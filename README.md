@@ -69,7 +69,7 @@ Set in `.env` (never commit real API keys):
 
 ```env
 GEMINI_API_KEY=your_gemini_api_key_here
-APP_URL=http://localhost:3000
+APP_URL=http://localhost:3000 .
 ```
 
 ---
