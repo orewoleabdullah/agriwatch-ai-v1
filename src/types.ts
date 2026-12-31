@@ -10,7 +10,7 @@ export type ActivityLevel = 'low' | 'moderate' | 'high';
 export type FlockDensity = 'low' | 'moderate' | 'high' | 'very_dense';
 export type OcclusionLevel = 'minimal' | 'moderate' | 'heavy';
 export type CountReliability = 'high' | 'medium' | 'low';
-export type AlertSeverity = 'warning' | 'critical';
+export type AlertSeverity = 'info' | 'warning' | 'critical';
 export type AlertStatus = 'active' | 'acknowledged' | 'resolved';
 export type AlertCategory = 'environmental' | 'behavioural' | 'correlated' | 'hygiene' | 'sensor_fault';
 export type ReadingStatus = 'normal' | 'warning' | 'critical' | 'fault';
@@ -257,7 +257,7 @@ export interface CorrelationInsight {
   farmId: string;
   timestamp: string;
   title: string;
-  severity: 'normal' | 'warning' | 'critical';
+  severity: 'normal' | 'info' | 'warning' | 'critical';
   confidenceLevel: ConfidenceLevel;
   fusionActive: boolean;
   missingInputs: Array<'vision' | 'sensor'>;

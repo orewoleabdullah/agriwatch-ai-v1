@@ -232,6 +232,12 @@ test('correlateVisionAndSensors honors behavior_pattern, huddling_detected, and 
       behavior_pattern: 'corner_crowding',
       huddling_detected: true,
       behavior_signals: ['normal_active'],
+      distribution: {
+        counts: { left: 7, center: 2, right: 1 },
+        percentages: { left: 70, center: 20, right: 10 },
+        dominantZone: 'left',
+        maxZonePct: 70,
+      },
       dropping_check: {
         visibility: 'insufficient',
         anomaly_detected: true,
@@ -492,3 +498,109 @@ test('normalizeZoneCounts, calculateDistributionFromZoneCounts, and aggregateMul
   assert.deepEqual(agg.distribution.percentages, { left: 60, center: 25, right: 15 });
   assert.equal(agg.distribution.dominantZone, 'left');
 });
+
+test('alert title logic labels low activity with spread birds as Low Activity Observation and only uses Clustering Observation when >65% in one zone', () => {
+  const spreadLowActivity = makeAnalysis({
+    activity_level: 'low',
+    behavior_pattern: 'reduced_activity',
+    huddling_detected: false,
+    behavior_signals: ['reduced_movement'],
+    total_detected_chickens: 12,
+    distribution: {
+      counts: { left: 4, center: 4, right: 4 },
+      percentages: { left: 33, center: 34, right: 33 },
+      dominantZone: 'balanced',
+      maxZonePct: 34,
+    },
+  });
+
+  // Fused normal temp + low activity spread across zones
+  const fusedSpread = correlateVisionAndSensors(spreadLowActivity, makeReading(25.0, 55), TEST_FARM);
+  assert.equal(fusedSpread.title, 'Low Activity Observation');
+  assert.doesNotMatch(fusedSpread.title, /Cluster|Huddl/i);
+
+  // Camera-only + low activity spread across zones
+  const camOnlySpread = correlateVisionAndSensors(spreadLowActivity, undefined, TEST_FARM);
+  assert.equal(camOnlySpread.title, 'Low Activity Observation (Camera Only)');
+  assert.doesNotMatch(camOnlySpread.title, /Cluster|Huddl/i);
+
+  // Even if model emits a huddling signal with balanced zones + low activity, do NOT label as Clustering Observation
+  const spreadWithHuddlingFlag = makeAnalysis({
+    activity_level: 'low',
+    huddling_detected: true,
+    behavior_signals: ['huddling', 'reduced_movement'],
+    total_detected_chickens: 12,
+    distribution: {
+      counts: { left: 4, center: 4, right: 4 },
+      percentages: { left: 33, center: 34, right: 33 },
+      dominantZone: 'balanced',
+      maxZonePct: 34,
+    },
+  });
+  const fusedSpreadFlag = correlateVisionAndSensors(spreadWithHuddlingFlag, makeReading(25.0, 55), TEST_FARM);
+  assert.equal(fusedSpreadFlag.title, 'Low Activity Observation');
+  const camOnlySpreadFlag = correlateVisionAndSensors(spreadWithHuddlingFlag, undefined, TEST_FARM);
+  assert.doesNotMatch(camOnlySpreadFlag.title, /Cluster|Huddl/i);
+
+  // Single-zone >65% clustering DOES yield Zone Clustering / Potential Huddling
+  const clustered = makeAnalysis({
+    activity_level: 'low',
+    total_detected_chickens: 10,
+    distribution: {
+      counts: { left: 7, center: 2, right: 1 },
+      percentages: { left: 70, center: 20, right: 10 },
+      dominantZone: 'left',
+      maxZonePct: 70,
+    },
+  });
+  const fusedCluster = correlateVisionAndSensors(clustered, makeReading(25.0, 55), TEST_FARM);
+  assert.equal(fusedCluster.title, 'Zone Clustering / Potential Huddling');
+  assert.equal(fusedCluster.severity, 'warning');
+
+  const camOnlyCluster = correlateVisionAndSensors(clustered, undefined, TEST_FARM);
+  assert.equal(camOnlyCluster.title, 'Zone Clustering / Potential Huddling (Camera Only)');
+  assert.equal(camOnlyCluster.severity, 'warning');
+
+  // Split flock (50% L / 15% C / 35% R) even if AI emits huddling_cluster MUST yield Uneven Distribution (info), never Huddling Cluster
+  const splitFlock = makeAnalysis({
+    behavior_pattern: 'huddling_cluster',
+    huddling_detected: true,
+    behavior_signals: ['huddling'],
+    total_detected_chickens: 20,
+    distribution: {
+      counts: { left: 10, center: 3, right: 7 },
+      percentages: { left: 50, center: 15, right: 35 },
+      dominantZone: 'balanced',
+      maxZonePct: 50,
+    },
+  });
+  const fusedSplit = correlateVisionAndSensors(splitFlock, makeReading(25.0, 55), TEST_FARM);
+  assert.equal(fusedSplit.title, 'Uneven Distribution');
+  assert.equal(fusedSplit.severity, 'info');
+  assert.doesNotMatch(fusedSplit.title, /Huddl|Cluster/i);
+  assert.doesNotMatch(fusedSplit.cameraSaw, /Huddling Cluster/i);
+  assert.match(fusedSplit.cameraSaw, /Uneven Distribution/);
+
+  const camOnlySplit = correlateVisionAndSensors(splitFlock, undefined, TEST_FARM);
+  assert.equal(camOnlySplit.title, 'Uneven Distribution (Camera Only)');
+  assert.equal(camOnlySplit.severity, 'info');
+  assert.doesNotMatch(camOnlySplit.title, /Huddl|Cluster/i);
+
+  // Split flock without huddling flag still emits Uneven Distribution (info)
+  const splitNoFlag = makeAnalysis({
+    behavior_pattern: 'normal_dispersed',
+    huddling_detected: false,
+    behavior_signals: ['normal_active'],
+    total_detected_chickens: 20,
+    distribution: {
+      counts: { left: 10, center: 3, right: 7 },
+      percentages: { left: 50, center: 15, right: 35 },
+      dominantZone: 'balanced',
+      maxZonePct: 50,
+    },
+  });
+  const fusedSplitNoFlag = correlateVisionAndSensors(splitNoFlag, makeReading(25.0, 55), TEST_FARM);
+  assert.equal(fusedSplitNoFlag.title, 'Uneven Distribution');
+  assert.equal(fusedSplitNoFlag.severity, 'info');
+});
+

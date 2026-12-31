@@ -107,6 +107,23 @@ export function MarkdownText({ text, className = '' }: MarkdownTextProps) {
 
     flushList(`list-${index}`);
 
+    const headingMatch = line.match(/^(#{1,3})\s+(.*)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const cls =
+        level === 1
+          ? 'text-base font-semibold text-slate-900 pt-1'
+          : level === 2
+          ? 'text-sm font-semibold text-slate-900 pt-1'
+          : 'text-sm font-semibold text-slate-800 pt-0.5';
+      elements.push(
+        <p key={`h-${index}`} className={cls}>
+          {renderInline(headingMatch[2], `h-${index}`)}
+        </p>
+      );
+      return;
+    }
+
     elements.push(
       <p key={`p-${index}`} className="leading-relaxed text-slate-700">
         {renderInline(line, `p-${index}`)}

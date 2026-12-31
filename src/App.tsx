@@ -11,6 +11,7 @@ import {
   Moon,
   Settings,
   ShieldCheck,
+  Sparkles,
   Sun,
   UserPlus,
   WifiOff,
@@ -47,6 +48,7 @@ import {
   sensorHealthLabel,
 } from './lib/rules';
 import { buildCanonicalSensorReading } from './lib/domainPhysics';
+import { buildSampleDemoBundle, DEMO_FARM_DEFAULTS } from './lib/simulation';
 import {
   ANALYSIS_IMAGE_MAX_WIDTH,
   ANALYSIS_IMAGE_QUALITY,
@@ -1433,7 +1435,7 @@ export default function App() {
       id: `farm_${Date.now()}`,
       userId,
       name: params.farmName?.trim() || `${params.name.split(' ')[0]}'s Poultry House`,
-      location: params.location?.trim() || 'Primary Farm Site',
+      location: params.location?.trim() || DEMO_FARM_DEFAULTS.location,
       flockType,
       flockSize: Math.max(100, Number(params.flockSize) || 4000),
       flockAgeDays: Math.min(56, Math.max(1, Number(params.flockAgeDays) || 14)),
@@ -1472,6 +1474,95 @@ export default function App() {
     showToast(`Created live monitoring workspace for ${params.name}.`);
     return null;
   };
+
+  const handleLoadSampleDemoData = useCallback(() => {
+    if (!activeFarm || !activeUser) return;
+    const bundle = buildSampleDemoBundle(activeFarm, activeUser.id);
+    setDb((prev) => ({
+      ...prev,
+      sensorReadings: [...prev.sensorReadings, ...bundle.readings],
+      analyses: [bundle.analysis, ...prev.analyses.slice(0, 24)],
+      alerts: [...bundle.alerts, ...prev.alerts],
+    }));
+    showToast(
+      `Loaded SIMULATED sample telemetry (${bundle.readings.length} readings) & ${bundle.alerts.length} active sensor-fusion alert${bundle.alerts.length === 1 ? '' : 's'}.`
+    );
+  }, [activeFarm, activeUser, showToast]);
+
+  const handleOpenDemoWorkspace = useCallback(() => {
+    const existingDemo = db.users.find((u) => u.email.toLowerCase() === DEMO_FARM_DEFAULTS.userEmail);
+    if (existingDemo) {
+      const demoFarm = db.farms.find((f) => f.userId === existingDemo.id);
+      setDb((prev) => {
+        const hasReadings = demoFarm
+          ? prev.sensorReadings.some((r) => r.farmId === demoFarm.id && r.userId === existingDemo.id)
+          : false;
+        if (demoFarm && !hasReadings) {
+          const bundle = buildSampleDemoBundle(demoFarm, existingDemo.id);
+          return {
+            ...prev,
+            activeUserId: existingDemo.id,
+            activeFarmByUser: { ...prev.activeFarmByUser, [existingDemo.id]: demoFarm.id },
+            sensorReadings: [...prev.sensorReadings, ...bundle.readings],
+            analyses: [bundle.analysis, ...prev.analyses.slice(0, 24)],
+            alerts: [...bundle.alerts, ...prev.alerts],
+          };
+        }
+        return { ...prev, activeUserId: existingDemo.id };
+      });
+      setActivePage('dashboard');
+      showToast(`Opened ${DEMO_FARM_DEFAULTS.farmName} (SIMULATED sample data).`);
+      return;
+    }
+
+    const nowMs = Date.now();
+    const userId = `user_demo_${nowMs}`;
+    const demoFarm: Farm = {
+      id: `farm_demo_${nowMs}`,
+      userId,
+      name: DEMO_FARM_DEFAULTS.farmName,
+      location: DEMO_FARM_DEFAULTS.location,
+      flockType: DEMO_FARM_DEFAULTS.flockType,
+      flockSize: DEMO_FARM_DEFAULTS.flockSize,
+      flockAgeDays: DEMO_FARM_DEFAULTS.flockAgeDays,
+      thresholdMode: 'auto_age_curve',
+      lightState: 'lights_on',
+      thresholds: {
+        minTempWarningC: 22.0,
+        maxTempWarningC: 29.0,
+        criticalTempC: 32.5,
+        maxHumidityWarningPct: 70,
+        lowActivitySensitivity: 'medium',
+        alertCooldownMinutes: 5,
+        recoveryDeadbandC: 1.0,
+      },
+      createdAt: new Date(nowMs).toISOString(),
+    };
+    const bundle = buildSampleDemoBundle(demoFarm, userId, nowMs);
+
+    setDb((prev) => ({
+      ...prev,
+      users: [
+        ...prev.users,
+        {
+          id: userId,
+          name: DEMO_FARM_DEFAULTS.userName,
+          email: DEMO_FARM_DEFAULTS.userEmail,
+          role: 'Farm Manager',
+          passwordHash: hashPassword('demo1234'),
+          createdAt: new Date(nowMs).toISOString(),
+        },
+      ],
+      activeUserId: userId,
+      farms: [...prev.farms, demoFarm],
+      activeFarmByUser: { ...prev.activeFarmByUser, [userId]: demoFarm.id },
+      sensorReadings: [...prev.sensorReadings, ...bundle.readings],
+      analyses: [bundle.analysis, ...prev.analyses.slice(0, 24)],
+      alerts: [...bundle.alerts, ...prev.alerts],
+    }));
+    setActivePage('dashboard');
+    showToast(`Loaded ${DEMO_FARM_DEFAULTS.farmName} with SIMULATED telemetry & active alert.`);
+  }, [db.users, db.farms, showToast]);
 
   const handleSignup = (name: string, email: string, password: string): string | null =>
     createAccountAndFarm({ name, email, password });
@@ -1611,7 +1702,7 @@ export default function App() {
                     required
                     value={onboardName}
                     onChange={(e) => setOnboardName(e.target.value)}
-                    placeholder="e.g., Grace Okonkwo"
+                    placeholder="e.g., Demo Farm Manager"
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
                   />
                 </div>
@@ -1628,7 +1719,7 @@ export default function App() {
                     required
                     value={onboardEmail}
                     onChange={(e) => setOnboardEmail(e.target.value)}
-                    placeholder="farmer@example.com"
+                    placeholder={DEMO_FARM_DEFAULTS.userEmail}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
                   />
                 </div>
@@ -1663,7 +1754,7 @@ export default function App() {
                         required
                         value={onboardFarmName}
                         onChange={(e) => setOnboardFarmName(e.target.value)}
-                        placeholder="e.g., Broiler House A"
+                        placeholder={DEMO_FARM_DEFAULTS.farmName}
                         className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
                       />
                     </div>
@@ -1676,7 +1767,7 @@ export default function App() {
                         type="text"
                         value={onboardLocation}
                         onChange={(e) => setOnboardLocation(e.target.value)}
-                        placeholder="e.g., Ibadan North Site"
+                        placeholder={DEMO_FARM_DEFAULTS.location}
                         className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
                       />
                     </div>
@@ -1738,6 +1829,15 @@ export default function App() {
                 className="w-full rounded-lg bg-[#14532D] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#166534] transition-colors cursor-pointer"
               >
                 {onboardMode === 'signup' ? 'Create Workspace' : 'Sign In'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleOpenDemoWorkspace}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-700/25 bg-emerald-50/80 px-4 py-2 text-xs font-medium text-[#14532D] hover:bg-emerald-100/80 transition-colors cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Load Sample Demo Data (SIMULATED)</span>
               </button>
             </form>
           </div>
@@ -2078,6 +2178,7 @@ export default function App() {
               onNavigate={setActivePage}
               onExplainAlertWithAI={handleExplainAlertWithAI}
               onInspectAnalysis={handleInspectSourceAnalysis}
+              onLoadSampleDemoData={handleLoadSampleDemoData}
             />
           )}
 

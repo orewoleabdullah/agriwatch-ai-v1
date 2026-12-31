@@ -1,4 +1,4 @@
-import { AlertTriangle, Camera, CheckCircle2, ShieldAlert, Thermometer } from 'lucide-react';
+import { AlertTriangle, Camera, CheckCircle2, Info, ShieldAlert, Thermometer } from 'lucide-react';
 import type { CorrelationInsight } from '../types';
 import {
   countReliabilityLabel,
@@ -22,6 +22,7 @@ export function CorrelationCard({
   const isFault = Boolean(insight.sensorHealth && insight.sensorHealth !== 'ok');
   const isCritical = insight.severity === 'critical';
   const isWarning = insight.severity === 'warning';
+  const isInfo = insight.severity === 'info';
 
   const borderClass = isFault
     ? 'border-orange-300'
@@ -29,6 +30,8 @@ export function CorrelationCard({
     ? 'border-red-200'
     : isWarning
     ? 'border-amber-200'
+    : isInfo
+    ? 'border-sky-200'
     : 'border-emerald-200';
 
   const headerTone = isFault
@@ -37,6 +40,8 @@ export function CorrelationCard({
     ? 'text-red-600'
     : isWarning
     ? 'text-amber-600'
+    : isInfo
+    ? 'text-sky-700'
     : 'text-emerald-700';
 
   const confidenceText = isFault
@@ -59,6 +64,8 @@ export function CorrelationCard({
                 <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
               ) : isWarning ? (
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              ) : isInfo ? (
+                <Info className="w-3.5 h-3.5 shrink-0" />
               ) : (
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
               )}
@@ -203,6 +210,8 @@ export function CorrelationCard({
             ? 'bg-red-50/70 text-red-950 border border-red-100'
             : isWarning
             ? 'bg-amber-50/70 text-amber-950 border border-amber-100'
+            : isInfo
+            ? 'bg-sky-50/70 text-sky-950 border border-sky-100'
             : 'bg-emerald-50/70 text-emerald-950 border border-emerald-100'
         }`}
       >

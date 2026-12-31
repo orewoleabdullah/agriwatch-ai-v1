@@ -5,6 +5,7 @@ import {
   Bot,
   Camera,
   CheckCircle2,
+  Info,
   ShieldAlert,
   Thermometer,
 } from 'lucide-react';
@@ -140,6 +141,7 @@ export function AlertsView({
           {visibleAlerts.map((alert) => {
             const isResolving = resolvingId === alert.id;
             const isCritical = alert.severity === 'critical';
+            const isInfo = alert.severity === 'info';
             const isSensorFault = alert.category === 'sensor_fault';
             const isAcknowledged = alert.status === 'acknowledged';
             const isResolved = alert.status === 'resolved';
@@ -159,6 +161,8 @@ export function AlertsView({
                     ? 'border-blue-200'
                     : isCritical
                     ? 'border-red-200'
+                    : isInfo
+                    ? 'border-sky-200'
                     : 'border-amber-200'
                 }`}
               >
@@ -180,6 +184,10 @@ export function AlertsView({
                       ) : isCritical ? (
                         <span className="inline-flex items-center gap-1 font-semibold text-red-600">
                           <ShieldAlert className="w-3.5 h-3.5" /> Critical
+                        </span>
+                      ) : isInfo ? (
+                        <span className="inline-flex items-center gap-1 font-semibold text-sky-700">
+                          <Info className="w-3.5 h-3.5" /> Info
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 font-semibold text-amber-600">

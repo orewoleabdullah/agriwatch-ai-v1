@@ -515,10 +515,22 @@ function summarizeCameraObservation(analysis: VisionAnalysis | undefined): strin
       rangeDiffersSignificantly(analysis.estimated_total_range, boxedCount))
       ? ` (est. flock range: ${analysis.estimated_total_range})`
       : '';
-  const patternText = analysis.behavior_pattern
-    ? behaviorPatternLabel(analysis.behavior_pattern)
-    : (analysis.behavior_signals ?? ['normal_active']).map(behaviorSignalLabel).join(', ');
   const dist = analysis.distribution.percentages;
+  const isSingleZoneCluster =
+    (analysis.distribution.maxZonePct ?? 0) > 65 && (analysis.total_detected_chickens ?? 0) >= 3;
+  const patternText = analysis.behavior_pattern
+    ? (analysis.behavior_pattern === 'huddling_cluster' ||
+        analysis.behavior_pattern === 'corner_crowding') &&
+      !isSingleZoneCluster
+      ? 'Uneven Distribution'
+      : behaviorPatternLabel(analysis.behavior_pattern)
+    : (analysis.behavior_signals ?? ['normal_active'])
+        .map((sig) =>
+          sig === 'huddling' && !isSingleZoneCluster
+            ? 'Uneven Distribution'
+            : behaviorSignalLabel(sig)
+        )
+        .join(', ');
   const dropCheck = analysis.dropping_check;
   const dropping =
     dropCheck?.visibility === 'insufficient'
@@ -654,13 +666,23 @@ export function correlateVisionAndSensors(
 
   const signals = hasPoultry ? analysis?.behavior_signals ?? [] : [];
   const pattern = hasPoultry ? analysis?.behavior_pattern : undefined;
+  const pct = analysis?.distribution.percentages ?? { left: 0, center: 0, right: 0 };
+  const totalBirds = analysis?.total_detected_chickens ?? 0;
+  const isZoneClustered =
+    hasPoultry && (analysis?.distribution.maxZonePct ?? 0) > 65 && totalBirds >= 3;
+  const isUnevenDistribution =
+    hasPoultry &&
+    !isZoneClustered &&
+    totalBirds >= 3 &&
+    ((analysis?.distribution.maxZonePct ?? 0) >= 50 ||
+      (pct.center <= 15 && pct.left > 0 && pct.right > 0));
   const hasHuddling =
     hasPoultry &&
-    (Boolean(analysis?.huddling_detected) ||
+    (isZoneClustered ||
+      Boolean(analysis?.huddling_detected) ||
       pattern === 'huddling_cluster' ||
       pattern === 'corner_crowding' ||
-      signals.includes('huddling') ||
-      ((analysis?.distribution.maxZonePct ?? 0) > 65 && (analysis?.total_detected_chickens ?? 0) >= 3));
+      signals.includes('huddling'));
   const hasPanting =
     hasPoultry &&
     (pattern === 'heat_spread_panting' || signals.includes('panting_or_wing_spreading'));
@@ -777,19 +799,33 @@ export function correlateVisionAndSensors(
     }
 
     if (hasHuddling && !isLowTemp && !isHighTemp) {
+      const title = isZoneClustered
+        ? 'Zone Clustering / Potential Huddling'
+        : isUnevenDistribution
+        ? 'Uneven Distribution'
+        : hasReducedActivity
+        ? 'Low Activity Observation'
+        : 'Low-Confidence Behavioural Observation';
+      const severity = !isZoneClustered && isUnevenDistribution ? 'info' : 'warning';
+      const recommendation = isZoneClustered
+        ? 'More than 65% of visible birds are grouped in a single zone, though temperature is within normal range. Check for localized drafts, feeder crowding, or resting pattern.'
+        : isUnevenDistribution
+        ? `Flock distribution is uneven (${pct.left}% L / ${pct.center}% C / ${pct.right}% R) without exceeding the >65% single-zone clustering threshold, and temperature is normal. Check feeder placement, water access, or overhead lighting balance.`
+        : hasReducedActivity
+        ? 'Observed flock activity is low while birds remain spread across zones and temperature is within normal range. Verify resting cycle, feed access, and drinker flow.'
+        : 'Birds show localized grouping signals without exceeding the >65% single-zone threshold, and temperature is within normal range. Check for localized drafts, feeder crowding, or resting pattern.';
       return attachVisionMeta({
         farmId: farm.id,
         timestamp: reading.timestamp > analysis.timestamp ? reading.timestamp : analysis.timestamp,
-        title: 'Low-Confidence Behavioural Observation',
-        severity: 'warning',
+        title,
+        severity,
         confidenceLevel: 'low',
         fusionActive: true,
         missingInputs: [],
         readingSource: reading.source,
         cameraSaw,
         sensorsRead,
-        recommendation:
-          'Birds are grouped together, though temperature is within normal range. Check for localized drafts, feeder crowding, or resting pattern.',
+        recommendation,
         nonDiagnosticNote: NON_DIAGNOSTIC_NOTE,
         sourceAnalysisId: analysis.id,
         sourceReadingId: reading.id,
@@ -860,7 +896,7 @@ export function correlateVisionAndSensors(
       return attachVisionMeta({
         farmId: farm.id,
         timestamp: reading.timestamp > analysis.timestamp ? reading.timestamp : analysis.timestamp,
-        title: 'Low-Confidence Activity Observation',
+        title: 'Low Activity Observation',
         severity: 'warning',
         confidenceLevel: 'low',
         fusionActive: true,
@@ -869,7 +905,26 @@ export function correlateVisionAndSensors(
         cameraSaw,
         sensorsRead,
         recommendation:
-          'Observed flock activity is low while temperature and humidity are normal. Verify if birds are in a normal resting cycle, or check feed and water lines.',
+          'Observed flock activity is low while birds are spread across zones and temperature/humidity are normal. Verify if birds are in a normal resting cycle, or check feed and water lines.',
+        nonDiagnosticNote: NON_DIAGNOSTIC_NOTE,
+        sourceAnalysisId: analysis.id,
+        sourceReadingId: reading.id,
+      });
+    }
+
+    if (isUnevenDistribution && !isLowTemp && !isHighTemp) {
+      return attachVisionMeta({
+        farmId: farm.id,
+        timestamp: reading.timestamp > analysis.timestamp ? reading.timestamp : analysis.timestamp,
+        title: 'Uneven Distribution',
+        severity: 'info',
+        confidenceLevel: 'low',
+        fusionActive: true,
+        missingInputs: [],
+        readingSource: reading.source,
+        cameraSaw,
+        sensorsRead,
+        recommendation: `Flock distribution is uneven (${pct.left}% L / ${pct.center}% C / ${pct.right}% R) below the >65% single-zone clustering threshold while temperature and humidity are normal. Check feeder placement, water access, or lighting uniformity.`,
         nonDiagnosticNote: NON_DIAGNOSTIC_NOTE,
         sourceAnalysisId: analysis.id,
         sourceReadingId: reading.id,
@@ -1028,11 +1083,11 @@ export function correlateVisionAndSensors(
     });
   }
 
-  if (hasHuddling && analysis) {
+  if (isZoneClustered && analysis) {
     return attachVisionMeta({
       farmId: farm.id,
       timestamp: analysis.timestamp,
-      title: 'Low-Confidence Clustering Observation (Camera Only)',
+      title: 'Zone Clustering / Potential Huddling (Camera Only)',
       severity: 'warning',
       confidenceLevel: 'low',
       fusionActive: false,
@@ -1040,7 +1095,24 @@ export function correlateVisionAndSensors(
       cameraSaw,
       sensorsRead,
       recommendation:
-        'Sensor fusion paused (missing environmental reading). Birds appear clustered — log a temperature & humidity reading to distinguish cold stress from normal resting or drafts.',
+        'Sensor fusion paused (missing environmental reading). Over 65% of visible birds appear in one zone — log a temperature & humidity reading to distinguish cold stress from normal resting or drafts.',
+      nonDiagnosticNote: NON_DIAGNOSTIC_NOTE,
+      sourceAnalysisId: analysis.id,
+    });
+  }
+
+  if (isUnevenDistribution && analysis) {
+    return attachVisionMeta({
+      farmId: farm.id,
+      timestamp: analysis.timestamp,
+      title: 'Uneven Distribution (Camera Only)',
+      severity: 'info',
+      confidenceLevel: 'low',
+      fusionActive: false,
+      missingInputs: ['sensor'],
+      cameraSaw,
+      sensorsRead,
+      recommendation: `Sensor fusion paused (missing environmental reading). Flock distribution is uneven (${pct.left}% L / ${pct.center}% C / ${pct.right}% R) below the >65% single-zone clustering threshold. Check feeder/lighting layout and log temperature & humidity for full context.`,
       nonDiagnosticNote: NON_DIAGNOSTIC_NOTE,
       sourceAnalysisId: analysis.id,
     });
@@ -1059,6 +1131,42 @@ export function correlateVisionAndSensors(
       sensorsRead,
       recommendation:
         'Sensor fusion paused (missing environmental reading). Possible heat-stress posture spotted — log current temperature & humidity to confirm thermal load.',
+      nonDiagnosticNote: NON_DIAGNOSTIC_NOTE,
+      sourceAnalysisId: analysis.id,
+    });
+  }
+
+  if (hasReducedActivity && analysis) {
+    return attachVisionMeta({
+      farmId: farm.id,
+      timestamp: analysis.timestamp,
+      title: 'Low Activity Observation (Camera Only)',
+      severity: 'warning',
+      confidenceLevel: 'low',
+      fusionActive: false,
+      missingInputs: ['sensor'],
+      cameraSaw,
+      sensorsRead,
+      recommendation:
+        'Sensor fusion paused (missing environmental reading). Observed flock activity is low with birds spread across zones — log current temperature & humidity to check for thermal stress or normal rest.',
+      nonDiagnosticNote: NON_DIAGNOSTIC_NOTE,
+      sourceAnalysisId: analysis.id,
+    });
+  }
+
+  if (hasHuddling && analysis) {
+    return attachVisionMeta({
+      farmId: farm.id,
+      timestamp: analysis.timestamp,
+      title: 'Low-Confidence Behavioural Observation (Camera Only)',
+      severity: 'warning',
+      confidenceLevel: 'low',
+      fusionActive: false,
+      missingInputs: ['sensor'],
+      cameraSaw,
+      sensorsRead,
+      recommendation:
+        'Sensor fusion paused (missing environmental reading). Localized grouping signal noted without >65% single-zone clustering — log a temperature & humidity reading to assess thermal comfort.',
       nonDiagnosticNote: NON_DIAGNOSTIC_NOTE,
       sourceAnalysisId: analysis.id,
     });

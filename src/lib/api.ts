@@ -368,6 +368,74 @@ export interface ChatResponse {
   citations?: string[];
 }
 
+const CHAT_REQUEST_TIMEOUT_MS = 20000;
+const CHAT_RETRY_BACKOFF_MS = 1000;
+
+function sanitizeChatText(value: unknown, maxLen = 280): string {
+  if (typeof value !== 'string') return '';
+  if (value.startsWith('data:image/') || value.startsWith('data:video/')) {
+    return '[omitted media payload]';
+  }
+  const compact = value.replace(/\s+/g, ' ').trim();
+  return compact.length > maxLen ? `${compact.slice(0, maxLen)}...` : compact;
+}
+
+export function isRetryableAdvisorError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if (err instanceof ApiError) {
+    if (err.code === 'ABORTED' || err.code === 'API_KEY_MISSING' || err.code === 'API_KEY_INVALID') {
+      return false;
+    }
+    if (err.code === 'TIMEOUT' || err.status === 504 || err.status === 408) return true;
+    if (err.code === 'RATE_LIMITED' || err.status === 429) return true;
+    if (err.status === 503) return true;
+  }
+  return false;
+}
+
+export function formatAdvisorFailureMessage(err: unknown, timeoutSec = 20): string {
+  if (err instanceof ApiError) {
+    if (err.code === 'ABORTED') return err.message;
+    if (err.code === 'TIMEOUT' || err.status === 504 || err.status === 408) {
+      return `Timeout (HTTP 504): The AI Advisor took longer than ${timeoutSec}s to respond. Please tap Retry.`;
+    }
+    if (err.code === 'RATE_LIMITED' || err.status === 429) {
+      return `Rate limit reached (HTTP 429): Too many requests right now. Please wait briefly and tap Retry.`;
+    }
+    if (err.code === 'NETWORK_ERROR' || err.status === 0) {
+      return `Network error: Unable to reach the AI Advisor server. Check your internet connection and tap Retry.`;
+    }
+    if (err.code === 'API_KEY_MISSING') {
+      return err.message;
+    }
+    if (err.status === 503) {
+      return `Service unavailable (HTTP 503): The AI Advisor is temporarily overloaded. Please tap Retry.`;
+    }
+    return err.message;
+  }
+  return err instanceof Error && err.message
+    ? err.message
+    : 'Unable to reach AI Advisor endpoint. Please tap Retry.';
+}
+
+function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ApiError('Request cancelled.', 499, 'ABORTED'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new ApiError('Request cancelled.', 499, 'ABORTED'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function sendAssistantMessage(params: {
   messages: ChatMessage[];
   farm: Farm;
@@ -376,7 +444,7 @@ export async function sendAssistantMessage(params: {
   correlationInsight: CorrelationInsight;
   activeAlerts: AlertItem[];
   signal?: AbortSignal;
-  onChunk?: (accumulatedText: string, deltaText: string) => void;
+  onChunk?: (accumulated: string, delta: string) => void;
 }): Promise<ChatResponse> {
   const {
     messages,
@@ -394,8 +462,8 @@ export async function sendAssistantMessage(params: {
   const effectiveThresholds = resolveEffectiveThresholds(farm);
   const farmContext = {
     farm_id: farm.id,
-    farmName: farm.name,
-    location: farm.location,
+    farmName: sanitizeChatText(farm.name, 100),
+    location: sanitizeChatText(farm.location, 120),
     flockType: farm.flockType,
     flockSize: farm.flockSize,
     flock_age_days: farm.flockAgeDays,
@@ -406,80 +474,65 @@ export async function sendAssistantMessage(params: {
     thi: latestReading?.thi ?? correlationInsight.thi ?? null,
     thi_category: latestReading?.thiCategory ?? correlationInsight.thiCategory ?? null,
     currentSensorFusionInsight: {
-      title: correlationInsight.title,
+      title: sanitizeChatText(correlationInsight.title, 120),
       severity: correlationInsight.severity,
       confidenceLevel: correlationInsight.confidenceLevel,
-      cameraSaw: correlationInsight.cameraSaw,
-      sensorsRead: correlationInsight.sensorsRead,
-      recommendation: correlationInsight.recommendation,
-      nonDiagnosticNote: correlationInsight.nonDiagnosticNote,
+      cameraSaw: sanitizeChatText(correlationInsight.cameraSaw, 240),
+      sensorsRead: sanitizeChatText(correlationInsight.sensorsRead, 200),
+      recommendation: sanitizeChatText(correlationInsight.recommendation, 260),
+      nonDiagnosticNote: sanitizeChatText(correlationInsight.nonDiagnosticNote, 180),
     },
-    environmentalReadingsTimeline: latestReading
+    latestReading: latestReading
       ? {
           totalReadingsCount: recentReadings.length,
-          latest: {
-            id: latestReading.id,
-            temperatureC: latestReading.temperature,
-            humidityPct: latestReading.humidity,
-            nh3Ppm: latestReading.nh3Ppm ?? null,
-            thi: latestReading.thi ?? null,
-            thiCategory: latestReading.thiCategory ?? null,
-            sensor_health: latestReading.sensorHealth ?? 'ok',
-            faultReason: latestReading.faultReason ?? null,
-            light_state: latestReading.lightState ?? farm.lightState ?? 'lights_on',
-            status: latestReading.status,
-            source: latestReading.source,
-            timestamp: latestReading.timestamp,
-          },
-          recentHistory: recentReadings.slice(-20).map((r) => ({
-            temperatureC: r.temperature,
-            humidityPct: r.humidity,
-            thi: r.thi ?? null,
-            sensor_health: r.sensorHealth ?? 'ok',
-            status: r.status,
-            source: r.source,
-            timestamp: r.timestamp,
-          })),
+          temperatureC: latestReading.temperature,
+          humidityPct: latestReading.humidity,
+          nh3Ppm: latestReading.nh3Ppm ?? null,
+          thi: latestReading.thi ?? null,
+          thiCategory: latestReading.thiCategory ?? null,
+          sensor_health: latestReading.sensorHealth ?? 'ok',
+          faultReason: sanitizeChatText(latestReading.faultReason, 120) || null,
+          light_state: latestReading.lightState ?? farm.lightState ?? 'lights_on',
+          status: latestReading.status,
+          source: latestReading.source,
+          timestamp: latestReading.timestamp,
         }
       : 'No environmental readings recorded yet',
-    cameraObservationsTimeline: latestAnalysis
+    latestVisionSummary: latestAnalysis
       ? {
           totalSnapshotsCount: analysesHistory.length,
-          recentSnapshots: analysesHistory.slice(0, 12).map((a) => ({
-            id: a.id,
-            cameraId: a.cameraId ?? 'CAM-01',
-            label: a.label,
-            captureMode: a.captureMode,
-            boxed_detections: a.average_chicken_count ?? a.total_detected_chickens,
-            detection_box_confidence: a.average_confidence,
-            count_reliability: a.count_reliability,
-            estimated_total_range: a.estimated_total_range,
-            flock_density: a.flock_density,
-            occlusion_level: a.occlusion_level,
-            count_uncertainty_note: a.count_uncertainty_note,
-            non_poultry_detected: a.non_poultry_detected,
-            activity_level: a.activity_level,
-            behavior_pattern: a.behavior_pattern,
-            huddling_detected: a.huddling_detected,
-            behavior_signals: a.behavior_signals,
-            dropping_check: a.dropping_check ?? a.dropping_anomaly_check,
-            distribution_percentages: a.distribution?.percentages ?? { left: 0, center: 0, right: 0 },
-            observable_indicators: Array.isArray(a.observable_indicators) ? a.observable_indicators : [],
-            timestamp: a.timestamp,
-          })),
+          cameraId: latestAnalysis.cameraId ?? 'CAM-01',
+          label: sanitizeChatText(latestAnalysis.label, 80),
+          boxed_detections: latestAnalysis.average_chicken_count ?? latestAnalysis.total_detected_chickens,
+          estimated_total_range: sanitizeChatText(latestAnalysis.estimated_total_range, 40) || undefined,
+          count_reliability: latestAnalysis.count_reliability,
+          activity_level: latestAnalysis.activity_level,
+          behavior_pattern: latestAnalysis.behavior_pattern,
+          distribution_percentages: latestAnalysis.distribution?.percentages ?? { left: 0, center: 0, right: 0 },
+          dropping_check: {
+            visibility: latestAnalysis.dropping_check?.visibility ?? (latestAnalysis.dropping_anomaly_check ? 'partial' : 'insufficient'),
+            anomaly_detected: Boolean(
+              latestAnalysis.dropping_check?.anomaly_detected ?? latestAnalysis.dropping_anomaly_check?.detected
+            ),
+            visual_note: sanitizeChatText(
+              latestAnalysis.dropping_check?.visual_note ?? latestAnalysis.dropping_anomaly_check?.note,
+              120
+            ),
+          },
+          observable_indicators: Array.isArray(latestAnalysis.observable_indicators)
+            ? latestAnalysis.observable_indicators.slice(0, 2).map((s) => sanitizeChatText(s, 120))
+            : [],
+          timestamp: latestAnalysis.timestamp,
         }
       : 'No camera frames analyzed yet',
     activeCorrelatedAlerts:
       activeAlerts.length > 0
-        ? activeAlerts.map((a) => ({
-            id: a.id,
+        ? activeAlerts.slice(0, 5).map((a) => ({
             severity: a.severity,
-            category: a.category,
-            confidenceLevel: a.confidenceLevel,
-            title: a.title,
-            cameraSaw: a.cameraSaw,
-            sensorsRead: a.sensorsRead,
-            combinedRecommendation: a.combinedRecommendation ?? a.message,
+            title: sanitizeChatText(a.title, 100),
+            triggerValue: sanitizeChatText(a.triggerValue, 60),
+            cameraSaw: sanitizeChatText(a.cameraSaw, 140),
+            sensorsRead: sanitizeChatText(a.sensorsRead, 140),
             timestamp: a.createdAt,
           }))
         : [],
@@ -487,195 +540,223 @@ export async function sendAssistantMessage(params: {
 
   const payloadMessages = messages
     .filter((m) => !m.error && typeof m.content === 'string' && m.content.trim().length > 0)
-    .map((m) => ({ role: m.role, content: m.content }));
+    .slice(-12)
+    .map((m) => ({ role: m.role, content: sanitizeChatText(m.content, 2000) }));
 
   if (payloadMessages.length === 0) {
     throw new Error('Cannot send an empty message to the AI Advisor.');
   }
 
-  const controller = new AbortController();
-  const timeoutMs = 60000;
-  let timedOut = false;
-  const onExternalAbort = () => controller.abort();
-  if (signal) {
-    if (signal.aborted) {
-      throw new ApiError('Request cancelled.', 499, 'ABORTED');
-    }
-    signal.addEventListener('abort', onExternalAbort, { once: true });
-  }
-  const timer = window.setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-  const startMs = Date.now();
   const wantsStream = Boolean(onChunk);
+  const timeoutSec = Math.round(CHAT_REQUEST_TIMEOUT_MS / 1000);
+  const maxAttempts = 2; // 1 initial attempt + 1 automatic retry on transient timeout/429/503
 
-  console.info(
-    `[AgriWatch Advisor] POST /api/chat (stream=${wantsStream}, farm="${farm.name}", turns=${payloadMessages.length})`
-  );
+  let lastErr: unknown;
 
-  let res: Response;
-  try {
-    res = await fetch('/api/chat', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(wantsStream ? { Accept: 'text/event-stream' } : {}),
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        messages: payloadMessages,
-        farmContext,
-        stream: wantsStream,
-      }),
-    });
-  } catch (err) {
-    window.clearTimeout(timer);
-    signal?.removeEventListener('abort', onExternalAbort);
-    const elapsed = Date.now() - startMs;
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      if (timedOut) {
-        console.error(`[AgriWatch Advisor] /api/chat timed out after ${elapsed}ms`);
-        throw new ApiError(
-          `HTTP 504 (TIMEOUT): AI Advisor request timed out after ${Math.round(timeoutMs / 1000)}s. Please tap Retry.`,
-          504,
-          'TIMEOUT'
-        );
-      }
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (signal?.aborted) {
       throw new ApiError('Request cancelled.', 499, 'ABORTED');
     }
-    const netMsg = err instanceof Error ? err.message : 'Network error';
-    console.error(`[AgriWatch Advisor] /api/chat network failure (${elapsed}ms):`, netMsg);
-    throw new ApiError(
-      `Network error communicating with /api/chat (${netMsg}). Please check your connection and tap Retry.`,
-      0,
-      'NETWORK_ERROR'
+
+    const controller = new AbortController();
+    let timedOut = false;
+    let emittedAnyChunk = false;
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, CHAT_REQUEST_TIMEOUT_MS);
+    const startMs = Date.now();
+
+    console.info(
+      `[AgriWatch Advisor] POST /api/chat (attempt=${attempt}/${maxAttempts}, stream=${wantsStream}, farm="${farm.name}", turns=${payloadMessages.length})`
     );
-  }
-
-  const elapsed = Date.now() - startMs;
-  const contentType = res.headers.get('content-type') ?? '';
-  console.info(
-    `[AgriWatch Advisor] /api/chat -> HTTP ${res.status} (${contentType.includes('event-stream') ? 'SSE' : 'JSON'}, ${elapsed}ms)`
-  );
-
-  if (!res.ok) {
-    window.clearTimeout(timer);
-    signal?.removeEventListener('abort', onExternalAbort);
-    throw await readApiErrorResponse(res, '/api/chat', 'Advisor');
-  }
-
-  if (wantsStream && contentType.includes('text/event-stream') && res.body) {
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let accumulated = '';
-    let finalReply = '';
-    let safetyRefusal = false;
-    let citations: string[] | undefined;
 
     try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const { events, remainder } = extractSseEvents(buffer);
-        buffer = remainder;
+      let res: Response;
+      try {
+        res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(wantsStream ? { Accept: 'text/event-stream' } : {}),
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            messages: payloadMessages,
+            farmContext,
+            stream: wantsStream,
+          }),
+        });
+      } catch (fetchErr) {
+        const elapsed = Date.now() - startMs;
+        if (fetchErr instanceof DOMException && fetchErr.name === 'AbortError') {
+          if (timedOut) {
+            console.error(`[AgriWatch Advisor] /api/chat timed out after ${elapsed}ms`);
+            throw new ApiError(
+              `Timeout (HTTP 504): The AI Advisor took longer than ${timeoutSec}s to respond. Please tap Retry.`,
+              504,
+              'TIMEOUT'
+            );
+          }
+          throw new ApiError('Request cancelled.', 499, 'ABORTED');
+        }
+        const netMsg = fetchErr instanceof Error ? fetchErr.message : 'Network error';
+        console.error(`[AgriWatch Advisor] /api/chat network failure (${elapsed}ms):`, netMsg);
+        throw new ApiError(
+          `Network error: Unable to reach the AI Advisor server (${netMsg}). Check your internet connection and tap Retry.`,
+          0,
+          'NETWORK_ERROR'
+        );
+      }
 
-        for (const ev of events) {
-          if (ev.type === 'meta' && ev.safetyRefusal) {
-            safetyRefusal = true;
-          } else if (ev.type === 'delta' && ev.text) {
-            accumulated += ev.text;
-            onChunk?.(accumulated, ev.text);
-          } else if (ev.type === 'done' && typeof ev.reply === 'string') {
-            finalReply = ev.reply;
-            if (ev.safetyRefusal) safetyRefusal = true;
-            if (Array.isArray(ev.citations)) citations = ev.citations;
-          } else if (ev.type === 'error') {
-            const status = typeof ev.status === 'number' ? ev.status : 502;
-            const code = typeof ev.code === 'string' ? ev.code : undefined;
-            const errText = ev.error || 'AI Advisor streaming error.';
-            const prefix = code ? `HTTP ${status} (${code})` : `HTTP ${status}`;
-            throw new ApiError(`${prefix}: ${errText}`, status, code);
-          }
-        }
+      const elapsed = Date.now() - startMs;
+      const contentType = res.headers.get('content-type') ?? '';
+      console.info(
+        `[AgriWatch Advisor] /api/chat -> HTTP ${res.status} (${contentType.includes('event-stream') ? 'SSE' : 'JSON'}, ${elapsed}ms)`
+      );
+
+      if (!res.ok) {
+        throw await readApiErrorResponse(res, '/api/chat', 'Advisor');
       }
-      if (buffer.trim()) {
-        const { events } = extractSseEvents(`${buffer}\n\n`);
-        for (const ev of events) {
-          if (ev.type === 'meta' && ev.safetyRefusal) {
-            safetyRefusal = true;
-          } else if (ev.type === 'delta' && ev.text) {
-            accumulated += ev.text;
-            onChunk?.(accumulated, ev.text);
-          } else if (ev.type === 'done' && typeof ev.reply === 'string') {
-            finalReply = ev.reply;
-            if (ev.safetyRefusal) safetyRefusal = true;
-            if (Array.isArray(ev.citations)) citations = ev.citations;
-          } else if (ev.type === 'error') {
-            const status = typeof ev.status === 'number' ? ev.status : 502;
-            const code = typeof ev.code === 'string' ? ev.code : undefined;
-            const errText = ev.error || 'AI Advisor streaming error.';
-            const prefix = code ? `HTTP ${status} (${code})` : `HTTP ${status}`;
-            throw new ApiError(`${prefix}: ${errText}`, status, code);
+
+      if (wantsStream && contentType.includes('text/event-stream') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let accumulated = '';
+        let finalReply = '';
+        let safetyRefusal = false;
+        let citations: string[] | undefined;
+
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const { events, remainder } = extractSseEvents(buffer);
+            buffer = remainder;
+
+            for (const ev of events) {
+              if (ev.type === 'meta' && ev.safetyRefusal) {
+                safetyRefusal = true;
+              } else if (ev.type === 'delta' && ev.text) {
+                emittedAnyChunk = true;
+                accumulated += ev.text;
+                onChunk?.(accumulated, ev.text);
+              } else if (ev.type === 'done' && typeof ev.reply === 'string') {
+                finalReply = ev.reply;
+                if (ev.safetyRefusal) safetyRefusal = true;
+                if (Array.isArray(ev.citations)) citations = ev.citations;
+              } else if (ev.type === 'error') {
+                const status = typeof ev.status === 'number' ? ev.status : 502;
+                const code = typeof ev.code === 'string' ? ev.code : undefined;
+                const errText = ev.error || 'AI Advisor streaming error.';
+                const prefix = code ? `HTTP ${status} (${code})` : `HTTP ${status}`;
+                throw new ApiError(`${prefix}: ${errText}`, status, code);
+              }
+            }
           }
+          if (buffer.trim()) {
+            const { events } = extractSseEvents(`${buffer}\n\n`);
+            for (const ev of events) {
+              if (ev.type === 'meta' && ev.safetyRefusal) {
+                safetyRefusal = true;
+              } else if (ev.type === 'delta' && ev.text) {
+                emittedAnyChunk = true;
+                accumulated += ev.text;
+                onChunk?.(accumulated, ev.text);
+              } else if (ev.type === 'done' && typeof ev.reply === 'string') {
+                finalReply = ev.reply;
+                if (ev.safetyRefusal) safetyRefusal = true;
+                if (Array.isArray(ev.citations)) citations = ev.citations;
+              } else if (ev.type === 'error') {
+                const status = typeof ev.status === 'number' ? ev.status : 502;
+                const code = typeof ev.code === 'string' ? ev.code : undefined;
+                const errText = ev.error || 'AI Advisor streaming error.';
+                const prefix = code ? `HTTP ${status} (${code})` : `HTTP ${status}`;
+                throw new ApiError(`${prefix}: ${errText}`, status, code);
+              }
+            }
+          }
+        } catch (streamErr) {
+          if (streamErr instanceof ApiError) throw streamErr;
+          if (streamErr instanceof DOMException && streamErr.name === 'AbortError') {
+            if (timedOut) {
+              throw new ApiError(
+                `Timeout (HTTP 504): The AI Advisor stream took longer than ${timeoutSec}s. Please tap Retry.`,
+                504,
+                'TIMEOUT'
+              );
+            }
+            throw new ApiError('Request cancelled.', 499, 'ABORTED');
+          }
+          const msg = streamErr instanceof Error ? streamErr.message : 'Stream interrupted.';
+          throw new ApiError(`HTTP 502 (STREAM_ERROR): ${msg}`, 502, 'STREAM_ERROR');
+        } finally {
+          reader.releaseLock();
         }
-      }
-    } catch (err) {
-      if (err instanceof ApiError) throw err;
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        if (timedOut) {
+
+        const reply = (finalReply || accumulated).trim();
+        if (!reply) {
           throw new ApiError(
-            `HTTP 504 (TIMEOUT): AI Advisor stream timed out after ${Math.round(timeoutMs / 1000)}s. Please tap Retry.`,
-            504,
-            'TIMEOUT'
+            `HTTP ${res.status}: AI Advisor returned an empty response. Please tap Retry.`,
+            502,
+            'EMPTY_RESPONSE'
           );
         }
-        throw new ApiError('Request cancelled.', 499, 'ABORTED');
+
+        return {
+          reply,
+          source: 'gemini_live',
+          ...(safetyRefusal ? { safetyRefusal: true } : {}),
+          ...(citations && citations.length > 0 ? { citations } : {}),
+        };
       }
-      const msg = err instanceof Error ? err.message : 'Stream interrupted.';
-      throw new ApiError(`HTTP 502 (STREAM_ERROR): ${msg}`, 502, 'STREAM_ERROR');
+
+      const data = await res.json().catch(() => null);
+      if (!data || typeof data.reply !== 'string' || !data.reply.trim()) {
+        console.error('[AgriWatch Advisor] /api/chat returned empty or invalid JSON:', data);
+        throw new ApiError(
+          `HTTP ${res.status}: AI Advisor returned an empty response. Please tap Retry.`,
+          502,
+          'EMPTY_RESPONSE'
+        );
+      }
+
+      return {
+        reply: data.reply.trim(),
+        source: 'gemini_live',
+        ...(data.safetyRefusal ? { safetyRefusal: true } : {}),
+        ...(Array.isArray(data.citations) && data.citations.length > 0 ? { citations: data.citations } : {}),
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts && !emittedAnyChunk && isRetryableAdvisorError(err)) {
+        console.warn(
+          `[AgriWatch Advisor] Transient error on attempt ${attempt} (${err instanceof ApiError ? err.status : 'unknown'}); retrying once in ${CHAT_RETRY_BACKOFF_MS}ms...`
+        );
+        window.clearTimeout(timer);
+        signal?.removeEventListener('abort', onExternalAbort);
+        await waitMs(CHAT_RETRY_BACKOFF_MS, signal);
+        continue;
+      }
+      throw new ApiError(
+        formatAdvisorFailureMessage(err, timeoutSec),
+        err instanceof ApiError ? err.status : 502,
+        err instanceof ApiError ? err.code : undefined
+      );
     } finally {
       window.clearTimeout(timer);
       signal?.removeEventListener('abort', onExternalAbort);
-      reader.releaseLock();
     }
-
-    const reply = (finalReply || accumulated).trim();
-    if (!reply) {
-      throw new ApiError(
-        `HTTP ${res.status}: AI Advisor returned an empty response. Please tap Retry.`,
-        502,
-        'EMPTY_RESPONSE'
-      );
-    }
-
-    return {
-      reply,
-      source: 'gemini_live',
-      ...(safetyRefusal ? { safetyRefusal: true } : {}),
-      ...(citations && citations.length > 0 ? { citations } : {}),
-    };
   }
 
-  window.clearTimeout(timer);
-  signal?.removeEventListener('abort', onExternalAbort);
-
-  const data = await res.json().catch(() => null);
-  if (!data || typeof data.reply !== 'string' || !data.reply.trim()) {
-    console.error('[AgriWatch Advisor] /api/chat returned empty or invalid JSON:', data);
-    throw new ApiError(
-      `HTTP ${res.status}: AI Advisor returned an empty response. Please tap Retry.`,
-      502,
-      'EMPTY_RESPONSE'
-    );
-  }
-
-  return {
-    reply: data.reply.trim(),
-    source: 'gemini_live',
-    ...(data.safetyRefusal ? { safetyRefusal: true } : {}),
-    ...(Array.isArray(data.citations) && data.citations.length > 0 ? { citations: data.citations } : {}),
-  };
+  throw new ApiError(
+    formatAdvisorFailureMessage(lastErr, timeoutSec),
+    lastErr instanceof ApiError ? lastErr.status : 502,
+    lastErr instanceof ApiError ? lastErr.code : undefined
+  );
 }

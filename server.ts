@@ -29,13 +29,65 @@ const isProd = process.env.NODE_ENV === 'production';
 const modelCooldownUntil = new Map<string, number>();
 const visionCache = new VisionLruCache<Record<string, unknown>>(30);
 
+const CHAT_FAST_MODEL_CHAIN = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
+const SERVER_CHAT_TIMEOUT_MS = 18000;
+
+function sanitizeFarmContextForChat(value: unknown, depth = 0): unknown {
+  if (depth > 6 || value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    if (value.startsWith('data:image/') || value.startsWith('data:video/') || value.length > 4000) {
+      return '[omitted media payload]';
+    }
+    return value.length > 600 ? `${value.slice(0, 600)}...` : value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((item) => sanitizeFarmContextForChat(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'imageSrc' || k === 'frames' || k === 'detections' || k === 'rawImage') continue;
+      out[k] = sanitizeFarmContextForChat(v, depth + 1);
+    }
+    return out;
+  }
+  return String(value);
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new ApiError(
+          `${label} timed out after ${Math.round(timeoutMs / 1000)}s.`,
+          504,
+          'TIMEOUT'
+        )
+      );
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function runInteractionWithFallback(
   ai: GoogleGenAI,
   buildRequest: (
     model: string
-  ) => Parameters<typeof ai.interactions.create>[0] & { stream?: false }
+  ) => Parameters<typeof ai.interactions.create>[0] & { stream?: false },
+  modelChain: readonly string[] = GEMINI_MODEL_CHAIN,
+  timeoutMs?: number
 ) {
-  const candidates = selectAvailableModels(GEMINI_MODEL_CHAIN, modelCooldownUntil, Date.now());
+  const candidates = selectAvailableModels(modelChain, modelCooldownUntil, Date.now());
   if (candidates.length === 0) {
     const soonestExpiry = Math.min(...Array.from(modelCooldownUntil.values()));
     const waitSec = Math.max(1, Math.ceil((soonestExpiry - Date.now()) / 1000));
@@ -52,54 +104,11 @@ async function runInteractionWithFallback(
 
   let lastRateLimitMsg = '';
   for (const model of candidates) {
-    const lastUserMessage = [...cleanMessages].reverse().find((m) => m.role === 'user')?.content ?? '';
-    const safetyCheck = checkDeterministicSafetyRefusal(lastUserMessage);
-    if (safetyCheck.refused && safetyCheck.reply) {
-      console.log(
-        `[AgriWatch API] /api/chat -> 200 OK (DETERMINISTIC SAFETY REFUSAL: ${safetyCheck.reason}, ${Date.now() - reqStart}ms)`
-      );
-      if (wantsStream) {
-        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache, no-transform');
-        res.setHeader('Connection', 'keep-alive');
-        res.setHeader('X-Accel-Buffering', 'no');
-        res.flushHeaders?.();
-        writeSse({ type: 'meta', modelUsed: 'safety-guardrail-v2', safetyRefusal: true });
-        writeSse({ type: 'delta', text: safetyCheck.reply });
-        writeSse({
-          type: 'done',
-          reply: safetyCheck.reply,
-          source: 'safety_guardrail',
-          modelUsed: 'safety-guardrail-v2',
-          safetyRefusal: true,
-          citations: safetyCheck.citations ?? ['KB-BIO-05'],
-        });
-        res.end();
-        return;
-      }
-      res.json({
-        reply: safetyCheck.reply,
-        source: 'safety_guardrail',
-        modelUsed: 'safety-guardrail-v2',
-        safetyRefusal: true,
-        citations: safetyCheck.citations ?? ['KB-BIO-05'],
-      });
-      return;
-    }
-
-    const ai = getGeminiClient();
-    if (!ai) {
-      console.error('[AgriWatch API] /api/chat -> 503 API_KEY_MISSING');
-      res.status(503).json({
-        status: 503,
-        code: 'API_KEY_MISSING',
-        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.',
-      });
-      return;
-    }
-
     try {
-      const interaction = await ai.interactions.create(buildRequest(model));
+      const reqPromise = ai.interactions.create(buildRequest(model));
+      const interaction = timeoutMs
+        ? await withTimeout(reqPromise, timeoutMs, `Model "${model}"`)
+        : await reqPromise;
       return { interaction, modelUsed: model };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -132,9 +141,11 @@ async function runStreamingChatWithFallback(
   ) => Parameters<typeof ai.interactions.create>[0] & { stream: true },
   onModelSelected: (model: string) => void,
   onDelta: (text: string) => void,
-  isAborted: () => boolean
+  isAborted: () => boolean,
+  modelChain: readonly string[] = CHAT_FAST_MODEL_CHAIN,
+  timeoutMs: number = SERVER_CHAT_TIMEOUT_MS
 ): Promise<{ reply: string; modelUsed: string }> {
-  const candidates = selectAvailableModels(GEMINI_MODEL_CHAIN, modelCooldownUntil, Date.now());
+  const candidates = selectAvailableModels(modelChain, modelCooldownUntil, Date.now());
   if (candidates.length === 0) {
     const soonestExpiry = Math.min(...Array.from(modelCooldownUntil.values()));
     const waitSec = Math.max(1, Math.ceil((soonestExpiry - Date.now()) / 1000));
@@ -152,12 +163,24 @@ async function runStreamingChatWithFallback(
   let lastRateLimitMsg = '';
   for (const model of candidates) {
     let accumulated = '';
+    const deadline = Date.now() + timeoutMs;
     try {
-      const stream = await ai.interactions.create(buildRequest(model));
+      const stream = await withTimeout(
+        ai.interactions.create(buildRequest(model)),
+        Math.max(1000, deadline - Date.now()),
+        `AI Advisor (${model})`
+      );
       onModelSelected(model);
       for await (const event of stream) {
         if (isAborted()) {
           return { reply: accumulated, modelUsed: model };
+        }
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            `AI Advisor (${model}) timed out after ${Math.round(timeoutMs / 1000)}s.`,
+            504,
+            'TIMEOUT'
+          );
         }
         if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
           accumulated += event.delta.text;
@@ -736,30 +759,6 @@ Strict Guardrails:
       return;
     }
 
-    const farmLabel =
-      farmContext && typeof farmContext === 'object' && typeof farmContext.farmName === 'string'
-        ? farmContext.farmName
-        : 'unknown farm';
-    console.log(
-      `[AgriWatch API] /api/chat request received (farm="${farmLabel}", turns=${cleanMessages.length})`
-    );
-
-    let contextJson = '';
-    if (farmContext) {
-      try {
-        contextJson = JSON.stringify(farmContext, null, 2);
-      } catch (serializeErr) {
-        console.warn('[AgriWatch API] /api/chat farmContext serialization warning:', serializeErr);
-        contextJson = String(farmLabel);
-      }
-    }
-
-    const contextBlock = contextJson
-      ? `\n\nACTIVE FARM STORED STATE (STRICT SOURCE OF TRUTH — NEVER INVENT MISSING VALUES):\n${contextJson}`
-      : '\n\nACTIVE FARM STORED STATE: No farm context provided.';
-
-    const systemInstruction = POULTRY_KNOWLEDGE_BASE + contextBlock;
-
     const wantsStream =
       req.body?.stream === true ||
       (typeof req.headers.accept === 'string' && req.headers.accept.includes('text/event-stream'));
@@ -770,6 +769,78 @@ Strict Guardrails:
       }
     };
 
+    const lastUserMessage = [...cleanMessages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    const safetyCheck = checkDeterministicSafetyRefusal(lastUserMessage);
+    if (safetyCheck.refused && safetyCheck.reply) {
+      console.log(
+        `[AgriWatch API] /api/chat -> 200 OK (DETERMINISTIC SAFETY REFUSAL: ${safetyCheck.reason}, ${Date.now() - reqStart}ms)`
+      );
+      if (wantsStream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders?.();
+        writeSse({ type: 'meta', modelUsed: 'safety-guardrail-v2', safetyRefusal: true });
+        writeSse({ type: 'delta', text: safetyCheck.reply });
+        writeSse({
+          type: 'done',
+          reply: safetyCheck.reply,
+          source: 'safety_guardrail',
+          modelUsed: 'safety-guardrail-v2',
+          safetyRefusal: true,
+          citations: safetyCheck.citations ?? ['KB-BIO-05'],
+        });
+        res.end();
+        return;
+      }
+      res.json({
+        reply: safetyCheck.reply,
+        source: 'safety_guardrail',
+        modelUsed: 'safety-guardrail-v2',
+        safetyRefusal: true,
+        citations: safetyCheck.citations ?? ['KB-BIO-05'],
+      });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      console.error('[AgriWatch API] /api/chat -> 503 API_KEY_MISSING');
+      res.status(503).json({
+        status: 503,
+        code: 'API_KEY_MISSING',
+        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const farmLabel =
+      farmContext && typeof farmContext === 'object' && typeof farmContext.farmName === 'string'
+        ? farmContext.farmName
+        : 'unknown farm';
+
+    let contextJson = '';
+    if (farmContext) {
+      try {
+        const sanitizedContext = sanitizeFarmContextForChat(farmContext);
+        contextJson = JSON.stringify(sanitizedContext);
+      } catch (serializeErr) {
+        console.warn('[AgriWatch API] /api/chat farmContext serialization warning:', serializeErr);
+        contextJson = String(farmLabel);
+      }
+    }
+
+    console.log(
+      `[AgriWatch API] /api/chat request received (farm="${farmLabel}", turns=${cleanMessages.length}, ctxBytes=${contextJson.length})`
+    );
+
+    const contextBlock = contextJson
+      ? `\n\nACTIVE FARM STORED STATE (STRICT SOURCE OF TRUTH — NEVER INVENT MISSING VALUES):\n${contextJson}`
+      : '\n\nACTIVE FARM STORED STATE: No farm context provided.';
+
+    const systemInstruction = POULTRY_KNOWLEDGE_BASE + contextBlock;
+
     let clientAborted = false;
     res.on('close', () => {
       if (!res.writableEnded) {
@@ -778,16 +849,16 @@ Strict Guardrails:
     });
 
     try {
-      const historyInput = cleanMessages.map((m) => {
+      const historyInput = cleanMessages.slice(-14).map((m) => {
         if (m.role === 'assistant') {
           return {
             type: 'model_output' as const,
-            content: [{ type: 'text' as const, text: m.content }],
+            content: [{ type: 'text' as const, text: m.content.slice(0, 2500) }],
           };
         }
         return {
           type: 'user_input' as const,
-          content: [{ type: 'text' as const, text: m.content }],
+          content: [{ type: 'text' as const, text: m.content.slice(0, 2000) }],
         };
       });
 
@@ -806,8 +877,8 @@ Strict Guardrails:
             input: historyInput,
             system_instruction: systemInstruction,
             generation_config: {
-              thinking_level: model === 'gemini-4-hydrogen' ? 'low' : 'minimal',
-              max_output_tokens: 1024,
+              thinking_level: 'minimal',
+              max_output_tokens: 900,
             },
             stream: true,
             store: false,
@@ -824,7 +895,9 @@ Strict Guardrails:
             }
             writeSse({ type: 'delta', text: delta });
           },
-          () => clientAborted
+          () => clientAborted,
+          CHAT_FAST_MODEL_CHAIN,
+          SERVER_CHAT_TIMEOUT_MS
         );
 
         if (clientAborted) {
@@ -863,16 +936,21 @@ Strict Guardrails:
         return;
       }
 
-      const { interaction, modelUsed } = await runInteractionWithFallback(ai, (model) => ({
-        model,
-        input: historyInput,
-        system_instruction: systemInstruction,
-        generation_config: {
-          thinking_level: model === 'gemini-4-hydrogen' ? 'low' : 'minimal',
-          max_output_tokens: 1024,
-        },
-        store: false,
-      }));
+      const { interaction, modelUsed } = await runInteractionWithFallback(
+        ai,
+        (model) => ({
+          model,
+          input: historyInput,
+          system_instruction: systemInstruction,
+          generation_config: {
+            thinking_level: 'minimal',
+            max_output_tokens: 900,
+          },
+          store: false,
+        }),
+        CHAT_FAST_MODEL_CHAIN,
+        SERVER_CHAT_TIMEOUT_MS
+      );
 
       const reply = interaction.output_text?.trim();
       if (!reply) {

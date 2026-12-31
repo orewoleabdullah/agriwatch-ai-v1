@@ -5,6 +5,7 @@ import {
   Bot,
   CheckCircle2,
   Droplets,
+  Sparkles,
   Thermometer,
   Users,
 } from 'lucide-react';
@@ -74,6 +75,7 @@ interface DashboardViewProps {
   onNavigate: (page: AppPage) => void;
   onExplainAlertWithAI: (alert: AlertItem) => void;
   onInspectAnalysis: (analysisId: string) => void;
+  onLoadSampleDemoData?: () => void;
 }
 
 export function DashboardView({
@@ -112,6 +114,7 @@ export function DashboardView({
   onNavigate,
   onExplainAlertWithAI,
   onInspectAnalysis,
+  onLoadSampleDemoData,
 }: DashboardViewProps) {
   const effectiveThresholds = resolveEffectiveThresholds(farm);
   const minTemp = effectiveThresholds.minTempWarningC ?? 22;
@@ -193,7 +196,13 @@ export function DashboardView({
     ...allAlerts.slice(0, 6).map((al) => ({
       id: `act_al_${al.id}`,
       timestamp: al.createdAt,
-      title: `${al.severity === 'critical' ? 'Critical' : 'Warning'}: ${al.title}`,
+      title: `${
+        al.severity === 'critical'
+          ? 'Critical'
+          : al.severity === 'info'
+          ? 'Info'
+          : 'Warning'
+      }: ${al.title}`,
       detail: `${al.confidenceLevel ? `${al.confidenceLevel} conf · ` : ''}${al.triggerValue}`,
       onClick: () => onNavigate('alerts'),
     })),
@@ -254,14 +263,26 @@ export function DashboardView({
                 Adjust house temperature live to see the same video flip between Cold Stress, Normal, and Heat Stress.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('environment')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Thermometer className="w-3.5 h-3.5 text-[#14532D]" />
-              <span>Adjust Sensors</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {readings.length === 0 && onLoadSampleDemoData && (
+                <button
+                  type="button"
+                  onClick={onLoadSampleDemoData}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700/25 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-[#14532D] hover:bg-emerald-100 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Load Sample Demo Data</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigate('environment')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Thermometer className="w-3.5 h-3.5 text-[#14532D]" />
+                <span>Adjust Sensors</span>
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -481,8 +502,10 @@ export function DashboardView({
             className={`mt-2 font-mono text-2xl font-semibold tabular-nums ${
               activeAlerts.some((a) => a.severity === 'critical')
                 ? 'text-red-600'
-                : activeAlerts.length > 0
+                : activeAlerts.some((a) => a.severity === 'warning')
                 ? 'text-amber-600'
+                : activeAlerts.length > 0
+                ? 'text-sky-700'
                 : 'text-green-600'
             }`}
           >
@@ -552,10 +575,18 @@ export function DashboardView({
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span
                           className={`font-semibold ${
-                            alert.severity === 'critical' ? 'text-red-600' : 'text-amber-600'
+                            alert.severity === 'critical'
+                              ? 'text-red-600'
+                              : alert.severity === 'info'
+                              ? 'text-sky-700'
+                              : 'text-amber-600'
                           }`}
                         >
-                          {alert.severity === 'critical' ? 'Critical' : 'Warning'}
+                          {alert.severity === 'critical'
+                            ? 'Critical'
+                            : alert.severity === 'info'
+                            ? 'Info'
+                            : 'Warning'}
                         </span>
                         {alert.confidenceLevel && (
                           <>
