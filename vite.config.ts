@@ -2,13 +2,46 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  const env = loadEnv(mode, process.cwd(), '');
+  const rawOrigin = (
+    env.VITE_PUBLIC_SITE_URL ||
+    process.env.VITE_PUBLIC_SITE_URL ||
+    env.APP_URL ||
+    process.env.APP_URL ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const publicSiteUrl = rawOrigin
+    ? /^https?:\/\//i.test(rawOrigin)
+      ? rawOrigin
+      : `https://${rawOrigin}`
+    : '';
+
   return {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'resolve-og-site-url',
+        transformIndexHtml(html: string): string {
+          const resolved = html.replace(/%VITE_PUBLIC_SITE_URL%/g, publicSiteUrl);
+          if (!publicSiteUrl) return resolved;
+          const absOg = `${publicSiteUrl}/og-image.png`;
+          return resolved
+            .replace(
+              /(<meta\s+property="og:image"\s+content=")[^"]*(")/i,
+              `$1${absOg}$2`
+            )
+            .replace(
+              /(<meta\s+name="twitter:image"\s+content=")[^"]*(")/i,
+              `$1${absOg}$2`
+            );
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

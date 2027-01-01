@@ -1608,6 +1608,74 @@ Strict Guardrails:
     }
   });
 
+  // Resolve a safe public origin for absolute OpenGraph/Twitter image URLs.
+  const resolveSafeOgImageUrl = (req: express.Request): string => {
+    const envOrigin = (
+      process.env.VITE_PUBLIC_SITE_URL ||
+      process.env.APP_URL ||
+      ''
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    if (envOrigin && /^https?:\/\/[a-zA-Z0-9.-]+(?::\d+)?(?:\/[^\s"']*)?$/i.test(envOrigin)) {
+      const normalized = envOrigin.replace(/^http:\/\//i, (m) =>
+        /localhost|127\.0\.0\.1/i.test(envOrigin) ? m : 'https://'
+      );
+      return `${normalized}/og-image.png`;
+    }
+
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || '')
+      .split(',')[0]
+      .trim();
+    const safeHost = /^[a-zA-Z0-9.-]+(?::\d+)?$/.test(rawHost) ? rawHost : '';
+    if (safeHost) {
+      const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(safeHost);
+      const proto = rawProto === 'http' && isLocal ? 'http' : 'https';
+      return `${proto}://${safeHost}/og-image.png`;
+    }
+    return '/og-image.png';
+  };
+
+  const injectOgImageMeta = (html: string, absoluteOgUrl: string): string => {
+    const escaped = absoluteOgUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    return html
+      .replace(/%VITE_PUBLIC_SITE_URL%\/og-image\.png/g, escaped)
+      .replace(
+        /(<meta\s+property="og:image"\s+content=")[^"]*(")/i,
+        `$1${escaped}$2`
+      )
+      .replace(
+        /(<meta\s+name="twitter:image"\s+content=")[^"]*(")/i,
+        `$1${escaped}$2`
+      );
+  };
+
+  // Explicit OpenGraph PNG route registered BEFORE Vite middleware, static files, and SPA catch-all.
+  app.get('/og-image.png', (_req, res) => {
+    const distOg = path.resolve(__dirname, 'dist', 'og-image.png');
+    const publicOg = path.resolve(__dirname, 'public', 'og-image.png');
+    const target = isProd && fs.existsSync(distOg)
+      ? distOg
+      : fs.existsSync(publicOg)
+      ? publicOg
+      : fs.existsSync(distOg)
+      ? distOg
+      : null;
+
+    if (!target) {
+      res.status(404).type('text/plain').send('og-image.png not found');
+      return;
+    }
+
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(target);
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1617,10 +1685,22 @@ Strict Guardrails:
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
+    const distIndexPath = path.join(distPath, 'index.html');
     if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+      const cachedIndexHtml = fs.existsSync(distIndexPath)
+        ? fs.readFileSync(distIndexPath, 'utf8')
+        : '';
+
+      // Serve static assets first; disable automatic index serving so `/` receives
+      // runtime absolute https:// og:image & twitter:image URLs even without build-time env vars.
+      app.use(express.static(distPath, { index: false }));
+      app.get('*', (req, res) => {
+        if (!cachedIndexHtml) {
+          res.sendFile(distIndexPath);
+          return;
+        }
+        const html = injectOgImageMeta(cachedIndexHtml, resolveSafeOgImageUrl(req));
+        res.status(200).type('text/html; charset=utf-8').send(html);
       });
     }
   }

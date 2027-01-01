@@ -1,5 +1,7 @@
 # AgriWatch AI — Intelligent Poultry Monitoring & Sensor-Fusion System
 
+![AgriWatch AI — Watch your flock, even at 2:00 a.m.](./public/og-image.png)
+
 Precision poultry monitoring MVP combining **2-pass AI computer vision**, **environmental telemetry (Temperature, Humidity, NH₃, THI)**, **early-warning sensor-fusion alerts**, and a **context-aware Poultry AI Advisor with voice** — backed by **Supabase Postgres, Auth, and private Storage**.
 
 ---
