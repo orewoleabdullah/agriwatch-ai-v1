@@ -53,7 +53,7 @@ export function CorrelationCard({
     : 'Low Confidence';
 
   return (
-    <div className={`rounded-xl border ${borderClass} bg-white ${compact ? 'p-4' : 'p-5'} space-y-3.5`}>
+    <div className={`rounded-2xl border ${borderClass} bg-white ${compact ? 'p-4 sm:p-5' : 'p-5 sm:p-6'} space-y-3.5 shadow-[0_1px_8px_rgba(11,43,24,0.03)]`}>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="space-y-1 min-w-0">
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -112,6 +112,11 @@ export function CorrelationCard({
               >
                 THI {insight.thi.toFixed(1)}
                 {insight.thiCategory ? ` (${insight.thiCategory})` : ''}
+              </span>
+            )}
+            {insight.readingSource === 'simulation' && (
+              <span className="inline-flex items-center rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-mono font-semibold uppercase tracking-wide text-amber-800 whitespace-nowrap">
+                SIMULATED
               </span>
             )}
             {insight.lightState === 'lights_off' && (

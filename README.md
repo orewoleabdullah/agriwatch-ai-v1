@@ -1,108 +1,127 @@
-# AgriWatch AI
+# AgriWatch AI — Intelligent Poultry Monitoring & Sensor-Fusion System
 
-An AI-powered poultry monitoring MVP designed to help farmers detect potential health, behavioural, and environmental anomalies early through computer vision on real uploaded footage, real CSV/JSON and manual environmental logs, a strict threshold alert engine, and a grounded AI assistant.
-
-> **Important Scope & Disclaimer:** AgriWatch AI is an early-warning monitoring and decision-support tool. It highlights observable patterns in footage and environmental readings—it **does not** diagnose poultry diseases or replace veterinary inspection.
+Precision poultry monitoring MVP combining **2-pass AI computer vision**, **environmental telemetry (Temperature, Humidity, NH₃, THI)**, **early-warning sensor-fusion alerts**, and a **context-aware Poultry AI Advisor with voice** — backed by **Supabase Postgres, Auth, and private Storage**.
 
 ---
 
-## Key Features
+## Problem & Solution
 
-- **Real Video & Computer Vision Monitoring:** Upload real `.mp4`, `.webm`, or `.mov` poultry footage (or `.jpg`/`.png` images) to automatically extract 4 evenly spaced frames in the browser (resized to max `800px` width, JPEG quality `0.8`), send them to the Gemini Vision API for structured JSON detection, draw normalized bounding boxes and Left / Center / Right zone dividers on canvas, and toggle between analyzed frames.
-- **Real Environmental Data Engine:** Tracks temperature (°C) and humidity (%) readings from real `.csv` / `.json` uploads (with row validation, preview counts, and a blank 2-row CSV template) or manual sensor reading entry. Supports deleting individual entries or clearing a farm's dataset.
-- **Intelligent Alert Engine:** Evaluates real environmental readings and vision analyses against configurable farm-specific strict greater-than thresholds (`>` warning, `>` critical, `>` humidity, `>65%` single-zone clustering, or `low` activity). Every alert links directly to its triggering reading or analysis record for one-click source inspection.
-- **Context-Aware AI Assistant:** Powered by the Gemini API and strictly grounded in the active farm's stored records and poultry management guidelines. Missing data is explicitly flagged rather than invented, and API failures show real error banners with Retry.
-- **Multi-Farm & User Support:** Clean account creation and sign-in with isolated per-user, per-farm workspaces persisted in `localStorage`, JSON/CSV farm data export, and confirmed per-farm data reset.
+**Problem:** Commercial and smallholder poultry flocks are highly sensitive to rapid shifts in heat stress (Temperature-Humidity Index, THI), poor litter conditions, crowding, and equipment faults. Manual walk-through checks miss subtle early behavioral warnings between inspections, and single-sensor alarms generate false positives without visual context.
+
+**Solution:** AgriWatch AI fuses visual observations from poultry house cameras (uploaded photos/videos or continuous live webcam snapshots) with environmental telemetry streams. It tracks **Left / Center / Right** zone distribution, detects partially occluded and distant background birds honestly with occlusion/reliability flags, correlates flock behavior against THI thresholds, and delivers grounded operational guidance through an AI Advisor.
 
 ---
 
-## Architecture & Tech Stack
+## Architecture & Real-World Stack
 
-| Layer | Technology |
-| :--- | :--- |
-| **Frontend** | React 19, TypeScript, Tailwind CSS v4, Lucide Icons, Recharts |
-| **Server / API Proxy** | Express (`server.ts`) with server-side `@google/genai` SDK |
-| **Computer Vision** | Client-side HTML5 `<video>` + `<canvas>` frame extraction → Gemini Vision API (structured JSON) |
-| **AI Assistant** | Gemini API (`ai.interactions.create`) + Poultry Domain Knowledge Base |
-| **Storage** | Browser `localStorage` scoped by `user_id` and `farm_id` |
+| Layer | Technology | Details |
+| --- | --- | --- |
+| **Frontend** | React 19, TypeScript, Vite 8, Tailwind CSS 4, Recharts, Lucide React | Responsive desktop + 360px mobile UI, interactive bounding boxes, live telemetry sliders, CSV/JSON import & export, offline queue banner |
+| **Backend API** | Express (`server.ts`) + `@google/genai` | Strictly server-side `GEMINI_API_KEY` and `SUPABASE_SECRET_KEY`; Bearer JWT verification via `supabase.auth.getUser(token)` |
+| **Vision Pipeline** | `gemini-3.5-flash-lite` (fallback chain) | Pre-flight image quality gate, `1024px / 0.82` still analysis & `800px / 0.75` live snapshots, 2-pass depth & zone sweep (foreground, partially occluded, and distant background birds), 15-box JSON cap with `MAX_TOKENS` guard |
+| **AI Advisor** | Streaming SSE `/api/chat` | Concise farm context injection, deterministic biosecurity/safety refusals, KB citations, AbortController timeout with retry, English Web Speech voice |
+| **Database & Auth** | Supabase Auth + PostgreSQL | Strict Row-Level Security (RLS) on all 7 tables scoped to `auth.uid()` — zero blanket `USING (true)` policies, zero legacy `anon` / `service_role` keys |
+| **Media Storage** | Supabase Storage (`coop-snapshots`) | Private bucket storing relative `image_path` keys served via signed URLs — raw base64 images are explicitly rejected by Postgres `CHECK` constraints |
+| **Telemetry Adapter** | Canonical Telemetry Layer (`src/lib/telemetry.ts`) | Normalizes `simulator`, `manual_entry`, `csv_import`, `json_import`, and `hardware_mqtt` payloads with fault detection (`offline`, `out_of_range`, `frozen_flatline`, `nan_invalid`) |
 
----
-
-## API Endpoints
-
-- `GET /api/health` — Reports server status and whether `GEMINI_API_KEY` is configured.
-- `POST /api/analyze-vision` — Accepts 1–5 resized base64 JPEG frames and returns structured chicken detections (`box_2d`, `confidence`, `zone`), per-frame counts, video average count, `activity_level`, and factual `observable_indicators`.
-- `POST /api/chat` — Context-aware poultry assistant endpoint grounded with the active farm's live state and poultry management guidelines.
-
----
-
-## Computer Vision JSON Contract
-
-```json
-{
-  "total_detected_chickens": 18,
-  "average_chicken_count": 18,
-  "average_confidence": 0.91,
-  "activity_level": "moderate",
-  "distribution": { "left": 6, "center": 8, "right": 4 },
-  "detections": [
-    { "label": "chicken", "confidence": 0.92, "box_2d": [410, 440, 520, 540], "zone": "center" }
-  ],
-  "observable_indicators": [
-    "Most detections occurred in the center region near the drinker line."
-  ]
-}
-```
+### Database Tables (`supabase/migrations/001_init_agriwatch.sql`)
+1. `public.profiles` — Linked 1:1 to `auth.users` via `handle_new_user()` trigger (defaults role to `Farm Manager`)
+2. `public.houses` — Poultry houses, flock type/size/age, and thermal thresholds per owner
+3. `public.vision_scans` — Structured Gemini Vision results & Storage `image_path` keys (base64 rejected)
+4. `public.sensor_readings` — Environmental telemetry, computed `thi` / `thi_category`, and generated `is_simulated` flag
+5. `public.alerts` — Correlated sensor-fusion alerts (`info`, `warning`, `critical`) with lifecycle tracking
+6. `public.chat_threads` — Per-house AI Advisor conversation threads
+7. `public.chat_messages` — Advisor messages, citations, and safety refusal flags
 
 ---
 
-## Getting Started Locally
+## Multi-Device Access & Security Model
+
+- **Cross-Device Sync:** Authenticated users sign in via Supabase Auth (`onAuthStateChange`). Their `profiles`, `houses`, `sensor_readings`, `vision_scans` (with signed image URLs), `alerts`, and `chat_threads` / `chat_messages` automatically hydrate from Supabase across any desktop, laptop, or phone.
+- **Bearer JWT Verification (`server.ts`):**
+  - `GET /api/telemetry` and `POST /api/telemetry` **require** a valid `Authorization: Bearer <token>` JWT, verify house ownership (`house.user_id === user.id`), and scope every query/write strictly to the authenticated user.
+  - `POST /api/analyze-vision` (alias: `POST /api/analyze-frame`) and `POST /api/chat` verify any supplied Bearer JWT (`401` on invalid/expired tokens) while keeping stateless inference available for judges using Local Demo Mode (no database rows read or exposed).
+- **Hybrid Fallback:** When signed out or when Supabase env vars are absent, the app runs in **Local Demo Mode** with a clear header badge and banner (`Viewing locally — Sign up or sign in to save across devices.`).
+- **Strictly Server-Side Secrets:** `GEMINI_API_KEY` and `SUPABASE_SECRET_KEY` (`sb_secret_...`) stay strictly inside `server.ts`. The browser only ever receives `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (`sb_publishable_...`), with runtime guards refusing secret keys in the client bundle.
+
+---
+
+## Demo Day Guide for Judges
+
+1. **Instant One-Click Entry:** Click **`Try Demo Farm (SIMULATED)`** below the minimal Sign In / Create Account forms.
+   - Demo mode intentionally starts with **zero pre-loaded bird counts or fake vision scans** (`vision_scans: []`).
+   - Simulated environmental telemetry (`SIMULATED` badge), temperature/humidity/THI charts, and environmental alerts are active immediately.
+   - KPI cards honestly display **`—`** (*Awaiting media*) until real footage is analyzed.
+2. **Run Real AI Vision Detection:**
+   - Upload any poultry photo or short video via **`Upload Photo / Video`**, or click **`Enable Camera`** for live continuous CCTV polling.
+   - Inspect bounding boxes across **Left / Center / Right** zones, occlusion level, estimated range, and manual chicken count verification.
+3. **Trigger Sensor-Fusion Correlation:**
+   - Open **Environment / Sensors** and adjust the Temperature / Humidity sliders (or start auto-simulation) to watch THI recalculate and correlate with real vision behavior.
+4. **Ask the AI Advisor:**
+   - Click **"Explain with AI"** on any alert or ask a flock management question in **AI Advisor** (supports English voice read-aloud and input).
+5. **Cross-Device Persistence (Optional):**
+   - Create an account with 3 minimal fields (**Full Name**, **Email**, **Password**) to sync houses, scans, alerts, and Advisor chat history across devices.
+   - *(Operators deploying a shared read-only judge account can create a Supabase Auth user and optionally set `VITE_SUPABASE_DEMO_EMAIL` / `VITE_SUPABASE_DEMO_PASSWORD` — leave blank to keep Local Demo Mode.)*
+
+---
+
+## Local Setup & Environment Variables
 
 ```bash
 npm install
+cp .env.example .env
 npm run dev
 ```
 
-### Environment Variables
+| Variable | Scope | Description |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Server only (`server.ts`) | Gemini API key for Vision analysis & AI Advisor |
+| `SUPABASE_URL` | Server only (`server.ts`) | Supabase project URL (`https://<ref>.supabase.co`) |
+| `SUPABASE_SECRET_KEY` | Server only (`server.ts`) | Modern Supabase secret key (`sb_secret_...`) — never prefix with `VITE_` |
+| `VITE_SUPABASE_URL` | Client-safe (`src/`) | Supabase project URL |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | Client-safe (`src/`) | Modern Supabase publishable key (`sb_publishable_...`) |
+| `HARDWARE_INGEST_KEY` | Optional server only | Device API key for `POST /api/telemetry/ingest` (ESP32 / MQTT) |
+| `WHATSAPP_ACCESS_TOKEN` | Optional server only | Meta WhatsApp Cloud API access token (never prefix with `VITE_`) |
+| `WHATSAPP_PHONE_NUMBER_ID` | Optional server only | Meta WhatsApp Business Phone Number ID |
+| `WHATSAPP_API_VERSION` | Optional server only | Meta Graph API version (defaults to `v26.0`) |
+| `WHATSAPP_TEMPLATE_NAME` | Optional server only | Approved template name for outside-24h window sends |
+| `VITE_SUPABASE_DEMO_EMAIL` | Optional client env | Shared demo account email (blank uses Local Demo Mode) |
+| `VITE_SUPABASE_DEMO_PASSWORD` | Optional client env | Shared demo account password (blank uses Local Demo Mode) |
 
-Set in `.env` (never commit real API keys):
+### Database Migrations
 
-```env
-GEMINI_API_KEY=your_gemini_api_key_here
-APP_URL=http://localhost:3000 .
-```
+Apply migrations in order using the Supabase CLI or SQL Editor:
 
----
+1. `supabase/migrations/001_init_agriwatch.sql` — Creates all 7 tables, indexes, `handle_new_user()` trigger, `is_simulated` generated column, base64 rejection checks, and strict `auth.uid()` RLS policies.
+2. `supabase/migrations/002_storage_coop_snapshots.sql` — Provisions private `coop-snapshots` Storage bucket and per-user object path RLS policies.
+3. `supabase/migrations/003_whatsapp_notifications.sql` — Adds RLS-protected per-house WhatsApp notification settings (`whatsapp_enabled`, `whatsapp_number`, `whatsapp_min_severity`) to `public.houses`.
 
-## Engineering & Safety Features
+### OpenGraph Social Preview Asset
 
-- **Canonical Hardware-Ready Telemetry:** Every reading flows through `CanonicalTelemetryReading` (`schema_version`, `source`, `temp_c`, `rh_pct`, optional `nh3_ppm`, `light_state`, `sensor_health`), enabling drop-in replacement with ESP32 + DHT22 / NH3 MQTT devices without rewriting alert or sensor-fusion logic.
-- **Sensor-Fault Quarantine:** Validates payloads before alert evaluation for `NaN` / null, physically out-of-range values, and 5-consecutive-identical `frozen_flatline` hardware stalls. Quarantined readings surface as **Sensor Fault / Offline** and are excluded from chart trends.
-- **Broiler Domain Physics & THI:** Supports age-based Week 1–5+ comfort curves (Days 1–56) with `Auto (Flock-Age Curve)` vs `Manual Override Thresholds`, live Temperature-Humidity Index (`THI = 0.8*T + (RH/100)*(T-14.4) + 46.4`), and `Lights On / Lights Off` dark-cycle suppression of false lethargy alerts.
-- **Tiered Sensor-Fusion Alerting with Hysteresis:** Enforces configurable cooldown deduplication (default 5 min), recovery deadband hysteresis (default 1.0°C), `Active / Acknowledged / Resolved` lifecycle states, and full traceability (`alert_id`, `reading_id`, `analysis_id`, `flockAgeDays`, `THI`).
-- **4-Stage CV Pipeline & Evaluation Harness:** Client-side brightness/Laplacian sharpness gate, server-side 15-box cap + conservative 3-zone tally + adversarial `no_poultry_in_frame` guard, calibrated uncertainty indicators, and live **MAE / MAPE (%)** metrics in Settings from manually verified counts.
-- **Deterministic AI Advisor Safety Guardrail:** Intercepts disease diagnosis and medication/dosage queries *before* calling Gemini, returning biosecurity isolation steps and a licensed veterinarian referral citing versioned KB IDs (`[KB-THERM-01]`..`[KB-LIGHT-06]`).
-- **Offline Resilience:** Detects connectivity changes, displays an amber offline banner while serving cached alerts/telemetry, and queues readings locally until reconnection.
-
----
-
-## Testing & Verification
+The source vector preview lives at `public/og-preview.svg` (`1200×630`). To rasterize `public/og-preview.png` for social crawlers (requires `sharp` or `rsvg-convert`):
 
 ```bash
-npm test       # Unit tests: broiler curves, THI, faults, hysteresis, safety refusal, MAE/MAPE
-npm run lint   # TypeScript typecheck (tsc --noEmit)
-npm run build  # Production Vite build
+npm i -D sharp
+node scripts/generate-og-preview.mjs
 ```
 
 ---
 
-## MVP Acceptance Criteria
+## Verification & Testing
 
-- [x] User registration, sign-in, and isolated farm workspaces with clean empty states
-- [x] Upload real poultry video footage & extract evenly spaced frames client-side with Stage-1 quality checks
-- [x] Live Gemini Vision chicken detection with bounding boxes, 3-zone tally, calibrated reliability, and adversarial no-poultry guard
-- [x] Real CSV/JSON upload, manual entry, and visibly tagged `SIMULATED` presenter controls (including fault-injection tests)
-- [x] Broiler flock-age comfort curves (Day 5 vs Day 35), THI readout, and light-cycle resting suppression
-- [x] Source-linked sensor-fusion alerts with cooldown, recovery deadband, and Acknowledge / Resolve workflow
-- [x] Grounded AI Advisor with deterministic pre-LLM diagnosis/dosing refusal, versioned KB citations, and English Web Speech API voice
-- [x] Live MAE / MAPE evaluation harness, offline queue, CSV/JSON export, and confirmed per-farm reset
+```bash
+# Run pure unit tests (auth bearer parsing, telemetry validation, THI rules, vision cache, advisor safety, image resizing, storage mappers)
+npm test
+
+# Type-check & production build
+npx tsc --noEmit
+npm run build
+```
+
+Includes **72+ automated unit tests** (`tsx --test src/lib/*.test.ts`) covering canonical telemetry normalization, THI stress categorization, alert cooldown/deadband rules, vision cache & `MAX_TOKENS` guards, advisor safety refusals, bearer token verification, telemetry payload validation, image resizing budgets, and Supabase row mappers.
+
+---
+
+## License & Disclaimer
+
+AgriWatch AI is an early-warning monitoring and decision-support tool — **not a veterinary diagnostic system**. Always verify critical alerts physically and consult a licensed poultry veterinarian for disease diagnosis or medication decisions. Environmental simulation data is always visibly labeled **`SIMULATED`**.

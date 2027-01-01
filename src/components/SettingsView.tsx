@@ -2,10 +2,7 @@ import React, { useState } from 'react';
 import {
   Bell,
   Building2,
-  ChevronDown,
-  ChevronUp,
   ClipboardCheck,
-  Cpu,
   Download,
   LogIn,
   LogOut,
@@ -35,6 +32,8 @@ import {
   resolveEffectiveThresholds,
   sensorHealthLabel,
 } from '../lib/domainPhysics';
+import { HardwareSetupCard } from './HardwareSetupCard';
+import { WhatsAppSettingsCard } from './WhatsAppSettingsCard';
 
 interface SettingsViewProps {
   activeUser: User;
@@ -44,6 +43,7 @@ interface SettingsViewProps {
   readings: SensorReading[];
   analyses: VisionAnalysis[];
   alerts: AlertItem[];
+  whatsappConfigured?: boolean;
   onSwitchUser: (userId: string) => void;
   onSignOut: () => void;
   onLogin: (email: string, password: string) => string | null;
@@ -61,7 +61,16 @@ interface SettingsViewProps {
     patch: Partial<
       Pick<
         Farm,
-        'name' | 'location' | 'flockType' | 'flockSize' | 'flockAgeDays' | 'thresholdMode' | 'lightState'
+        | 'name'
+        | 'location'
+        | 'flockType'
+        | 'flockSize'
+        | 'flockAgeDays'
+        | 'thresholdMode'
+        | 'lightState'
+        | 'whatsappEnabled'
+        | 'whatsappNumber'
+        | 'whatsappMinSeverity'
       >
     >
   ) => void;
@@ -78,6 +87,7 @@ export function SettingsView({
   readings,
   analyses,
   alerts,
+  whatsappConfigured = false,
   onSwitchUser,
   onSignOut,
   onLogin,
@@ -106,7 +116,6 @@ export function SettingsView({
 
   // Inline confirmation for wiping active farm data
   const [confirmingReset, setConfirmingReset] = useState(false);
-  const [showArchitecture, setShowArchitecture] = useState(false);
 
   const handleAuthSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -214,7 +223,7 @@ export function SettingsView({
   return (
     <div className="space-y-6">
       {/* Configurable Alert Thresholds */}
-      <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-5">
+      <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
@@ -223,64 +232,7 @@ export function SettingsView({
             <p className="text-xs text-slate-500 mt-0.5">
               Changes immediately update chart reference lines and alert evaluations (strict greater-than rules).
             </p>
-            {/* Collapsible System Architecture & Data Transparency */}
-      <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setShowArchitecture((v) => !v)}
-          className="w-full px-5 py-4 flex items-center justify-between gap-3 text-left hover:bg-slate-50 cursor-pointer"
-        >
-          <div className="flex items-center gap-2">
-            <Cpu className="w-4 h-4 text-[#14532D]" />
-            <span className="text-sm font-semibold text-slate-900">
-              System Architecture &amp; Data Transparency
-            </span>
           </div>
-          {showArchitecture ? (
-            <ChevronUp className="w-4 h-4 text-slate-500" />
-          ) : (
-            <ChevronDown className="w-4 h-4 text-slate-500" />
-          )}
-        </button>
-
-        {showArchitecture && (
-          <div className="px-5 pb-5 pt-1 border-t border-slate-100 space-y-4 text-xs text-slate-700">
-            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-amber-950 font-medium">
-              Early-warning monitoring &amp; decision support only — not a veterinary diagnostic device.
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <p className="font-semibold text-slate-900">Live vs. Simulated Sources</p>
-                <ul className="list-disc pl-4 space-y-1 text-slate-600">
-                  <li>
-                    <strong>Live:</strong> Gemini Vision analysis on uploaded video/image/webcam frames, server-side Advisor + safety refusal layer, manual entries, CSV/JSON imports.
-                  </li>
-                  <li>
-                    <strong>Simulated (explicitly tagged):</strong> Presenter sliders, 4-stage automatic cycle, fault-injection buttons.
-                  </li>
-                  <li>
-                    <strong>Hardware-Ready:</strong> Canonical MQTT ingestion contract swaps in ESP32 + DHT22 (+ optional NH3) without rewriting alert or fusion logic.
-                  </li>
-                </ul>
-              </div>
-              <div className="space-y-1.5">
-                <p className="font-semibold text-slate-900">Canonical ESP32 / MQTT Telemetry Contract</p>
-                <pre className="rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[10px] leading-relaxed overflow-x-auto">{`{
-  "schema_version": "1.0",
-  "device_id": "esp32-house-01",
-  "source": "hardware_mqtt",
-  "temperature_c": 26.4,
-  "humidity_pct": 58.0,
-  "nh3_ppm": 12.5,
-  "light_state": "lights_on",
-  "sensor_health": "ok"
-}`}</pre>
-              </div>
-            </div>
-          </div>
-        )}
-      </section>
-    </div>
           {!confirmingReset ? (
             <button
               type="button"
@@ -601,7 +553,7 @@ export function SettingsView({
 
       {/* Evaluation Harness & Notification Channels Preview */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-4">
           <div className="flex items-center gap-2">
             <ClipboardCheck className="w-4 h-4 text-[#14532D]" />
             <h3 className="text-base font-semibold text-slate-900">
@@ -641,7 +593,7 @@ export function SettingsView({
           )}
         </section>
 
-        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+        <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-3">
           <div className="flex items-center gap-2">
             <Bell className="w-4 h-4 text-[#14532D]" />
             <h3 className="text-base font-semibold text-slate-900">Notification Channels</h3>
@@ -669,7 +621,7 @@ export function SettingsView({
       {/* Farm CRUD & Accounts Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Poultry Houses / Farms */}
-        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Building2 className="w-4 h-4 text-[#14532D]" />
@@ -678,7 +630,7 @@ export function SettingsView({
             <button
               type="button"
               onClick={() => setShowNewFarm((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg bg-[#14532D] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#166534] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-full bg-[#14532D] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0B2B18] transition-colors cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Add House</span>
@@ -737,7 +689,7 @@ export function SettingsView({
               <div className="flex gap-2">
                 <button
                   type="submit"
-                  className="rounded-lg bg-[#14532D] px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
+                  className="rounded-full bg-[#14532D] px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
                 >
                   Save House
                 </button>
@@ -806,7 +758,7 @@ export function SettingsView({
         </section>
 
         {/* Farmer Account Switcher & Auth */}
-        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Users className="w-4 h-4 text-[#14532D]" />
@@ -916,7 +868,7 @@ export function SettingsView({
       </div>
 
       {/* Monitoring History & Export */}
-      <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+      <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <h3 className="text-base font-semibold text-slate-900">
@@ -973,6 +925,16 @@ export function SettingsView({
           )}
         </div>
       </section>
+
+      {/* Notification Channels · WhatsApp Alert Settings */}
+      <WhatsAppSettingsCard
+        farm={activeFarm}
+        whatsappConfigured={whatsappConfigured}
+        onUpdateFarm={onUpdateFarm}
+      />
+
+      {/* Collapsible ESP32 / Hardware Ingestion Setup Guide */}
+      <HardwareSetupCard farm={activeFarm} />
     </div>
   );
 }

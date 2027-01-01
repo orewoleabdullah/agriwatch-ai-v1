@@ -4,7 +4,6 @@ import type {
   FarmThresholds,
   ReadingStatus,
   SensorReading,
-  VisionAnalysis,
 } from '../types';
 import { buildCanonicalSensorReading } from './domainPhysics';
 import { classifyReadingStatus, evaluateCorrelatedAlerts } from './rules';
@@ -25,7 +24,6 @@ export function buildSampleDemoBundle(
   nowMs = Date.now()
 ): {
   readings: SensorReading[];
-  analysis: VisionAnalysis;
   alerts: AlertItem[];
 } {
   const samplePoints = [
@@ -58,58 +56,9 @@ export function buildSampleDemoBundle(
   }
 
   const latestReading = readings[readings.length - 1];
-  const analysis: VisionAnalysis = {
-    id: `va_demo_${nowMs}`,
-    farmId: farm.id,
-    userId,
-    cameraId: 'CAM-01',
-    label: 'SIMULATED Sample Observation (CAM-01)',
-    imageSrc: '',
-    mediaType: 'video_frame',
-    captureMode: 'manual_inspect',
-    analysisStatus: 'success',
-    total_detected_chickens: 15,
-    average_chicken_count: 15,
-    average_confidence: 0.89,
-    flock_density: 'moderate',
-    occlusion_level: 'moderate',
-    count_reliability: 'medium',
-    estimated_total_range: '30-36',
-    count_uncertainty_note:
-      'SIMULATED demo observation illustrating sensor-fusion heat stress correlation without requiring a live camera upload.',
-    non_poultry_detected: false,
-    no_poultry_in_frame: false,
-    activity_level: 'low',
-    behavior_pattern: 'heat_spread_panting',
-    huddling_detected: false,
-    behavior_signals: ['panting_or_wing_spreading', 'dispersed', 'reduced_movement'],
-    dropping_check: {
-      visibility: 'partial',
-      anomaly_detected: false,
-      visual_note: 'SIMULATED sample — dry litter visible in sampled walkway.',
-    },
-    dropping_anomaly_check: {
-      detected: false,
-      note: 'SIMULATED sample — dry litter visible in sampled walkway.',
-    },
-    zone_counts: { left: 10, center: 12, right: 11 },
-    distribution: {
-      counts: { left: 10, center: 12, right: 11 },
-      percentages: { left: 30, center: 37, right: 33 },
-      dominantZone: 'balanced',
-      maxZonePct: 37,
-    },
-    observable_indicators: [
-      'SIMULATED: Birds spread evenly away from center brooder lane.',
-      'SIMULATED: Open-wing posture noted alongside elevated THI reading.',
-    ],
-    detections: [],
-    source: 'gemini_vision',
-    timestamp: new Date(nowMs).toISOString(),
-  };
-
-  const alerts = evaluateCorrelatedAlerts(analysis, latestReading, farm, []);
-  return { readings, analysis, alerts };
+  // Zero fake vision scans or bird counts in demo mode — emit sensor-only environmental alerts only.
+  const alerts = evaluateCorrelatedAlerts(undefined, latestReading, farm, []);
+  return { readings, alerts };
 }
 
 export type SimulationStageId = 'normal' | 'elevated' | 'critical' | 'recovery';

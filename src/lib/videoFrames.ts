@@ -3,12 +3,50 @@ import type { ImageQualityMetrics } from '../types';
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 export const ACCEPTED_MEDIA_TYPES =
   'video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp';
-export const DEFAULT_FRAME_MAX_WIDTH = 720;
-export const DEFAULT_JPEG_QUALITY = 0.7;
-export const ANALYSIS_IMAGE_MAX_WIDTH = 720;
-export const ANALYSIS_IMAGE_QUALITY = 0.7;
+export const DEFAULT_FRAME_MAX_WIDTH = 800;
+export const DEFAULT_JPEG_QUALITY = 0.75;
+export const ANALYSIS_IMAGE_MAX_WIDTH = 1024;
+export const ANALYSIS_IMAGE_QUALITY = 0.82;
 export const THUMBNAIL_MAX_WIDTH = 480;
 export const THUMBNAIL_JPEG_QUALITY = 0.6;
+
+/**
+ * Computes proportional target dimensions so the longest edge (width OR height)
+ * never exceeds `maxEdge` (default 1024px for still/manual analysis). Never upscales smaller images.
+ */
+export function computeResizedDimensions(
+  srcW: number,
+  srcH: number,
+  maxEdge = ANALYSIS_IMAGE_MAX_WIDTH
+): { width: number; height: number } {
+  const safeW = Number.isFinite(srcW) && srcW > 0 ? srcW : maxEdge;
+  const safeH = Number.isFinite(srcH) && srcH > 0 ? srcH : Math.round(maxEdge * 0.5625);
+  const safeMax = Math.max(1, Math.round(maxEdge));
+  const longest = Math.max(safeW, safeH);
+  const scale = longest > safeMax ? safeMax / longest : 1;
+  return {
+    width: Math.max(1, Math.round(safeW * scale)),
+    height: Math.max(1, Math.round(safeH * scale)),
+  };
+}
+
+/**
+ * Converts a base64 `data:` image URL into a binary Blob ready for Supabase Storage upload.
+ */
+export function dataUrlToBlob(dataUrl: string): Blob {
+  const parts = String(dataUrl || '').split(',');
+  if (parts.length !== 2 || !parts[0].startsWith('data:')) {
+    throw new Error('Invalid image data URL.');
+  }
+  const mimeMatch = parts[0].match(/^data:([^;]+);base64$/i);
+  const mimeType = mimeMatch ? mimeMatch[1].toLowerCase() : 'image/jpeg';
+  const binary = atob(parts[1]);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType });
+}
 
 const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/webm', 'video/quicktime']);
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -340,9 +378,7 @@ export async function extractVideoFrames(
 
   const srcW = meta.width || video.videoWidth || DEFAULT_FRAME_MAX_WIDTH;
   const srcH = meta.height || video.videoHeight || 360;
-  const scale = srcW > maxWidth ? maxWidth / srcW : 1;
-  const targetW = Math.max(1, Math.round(srcW * scale));
-  const targetH = Math.max(1, Math.round(srcH * scale));
+  const { width: targetW, height: targetH } = computeResizedDimensions(srcW, srcH, maxWidth);
 
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
@@ -423,9 +459,7 @@ export async function resizeImageElementToJpeg(
 ): Promise<ExtractedFrame> {
   const srcW = img.naturalWidth || ANALYSIS_IMAGE_MAX_WIDTH;
   const srcH = img.naturalHeight || 450;
-  const scale = srcW > maxWidth ? maxWidth / srcW : 1;
-  const targetW = Math.max(1, Math.round(srcW * scale));
-  const targetH = Math.max(1, Math.round(srcH * scale));
+  const { width: targetW, height: targetH } = computeResizedDimensions(srcW, srcH, maxWidth);
 
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
@@ -489,16 +523,15 @@ export function computeContainedRect(
 export function captureFrameFromVideoElement(
   video: HTMLVideoElement,
   maxWidth = DEFAULT_FRAME_MAX_WIDTH,
-  label = 'CAM-01 Live Snapshot'
+  label = 'CAM-01 Live Snapshot',
+  jpegQuality = DEFAULT_JPEG_QUALITY
 ): ExtractedFrame {
   if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
     throw new Error('Camera feed is not ready yet. Ensure the video metadata has loaded and a frame is visible.');
   }
   const srcW = video.videoWidth;
   const srcH = video.videoHeight;
-  const scale = srcW > maxWidth ? maxWidth / srcW : 1;
-  const targetW = Math.max(1, Math.round(srcW * scale));
-  const targetH = Math.max(1, Math.round(srcH * scale));
+  const { width: targetW, height: targetH } = computeResizedDimensions(srcW, srcH, maxWidth);
 
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
@@ -508,7 +541,7 @@ export function captureFrameFromVideoElement(
     throw new Error('Could not initialize canvas context to capture camera frame.');
   }
   ctx.drawImage(video, 0, 0, targetW, targetH);
-  const dataUrl = canvas.toDataURL('image/jpeg', DEFAULT_JPEG_QUALITY);
+  const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
   const base64 = dataUrl.split(',')[1] || '';
   const imageQuality = computeImageQualityMetrics(canvas);
 

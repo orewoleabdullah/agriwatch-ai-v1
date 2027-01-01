@@ -5,7 +5,9 @@ import {
   Bot,
   Camera,
   CheckCircle2,
+  ExternalLink,
   Info,
+  MessageSquare,
   ShieldAlert,
   Thermometer,
 } from 'lucide-react';
@@ -16,6 +18,8 @@ import {
   NON_DIAGNOSTIC_NOTE,
   readingSourceLabel,
 } from '../lib/rules';
+import { buildWhatsAppWebUrl, formatWhatsAppAlertMessage } from '../lib/whatsapp';
+import type { WhatsAppDispatchResult } from '../lib/api';
 
 interface AlertsViewProps {
   farm: Farm;
@@ -24,6 +28,7 @@ interface AlertsViewProps {
   onAcknowledgeAlert: (alertId: string) => void;
   onResolveAlert: (alertId: string, note: string) => void;
   onExplainAlertWithAI: (alert: AlertItem) => void;
+  onSendAlertWhatsApp?: (alert: AlertItem) => Promise<WhatsAppDispatchResult | null>;
   onInspectSourceReading: (readingId: string) => void;
   onInspectSourceAnalysis: (analysisId: string) => void;
 }
@@ -35,12 +40,15 @@ export function AlertsView({
   onAcknowledgeAlert,
   onResolveAlert,
   onExplainAlertWithAI,
+  onSendAlertWhatsApp,
   onInspectSourceReading,
   onInspectSourceAnalysis,
 }: AlertsViewProps) {
   const [filter, setFilter] = useState<'active' | 'acknowledged' | 'resolved' | 'all'>('active');
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [noteText, setNoteText] = useState('');
+  const [waSendingId, setWaSendingId] = useState<string | null>(null);
+  const [waFeedbackById, setWaFeedbackById] = useState<Record<string, { text: string; dryRun?: boolean; error?: boolean }>>({});
 
   const activeCount = alerts.filter((a) => a.status === 'active').length;
   const acknowledgedCount = alerts.filter((a) => a.status === 'acknowledged').length;
@@ -56,7 +64,7 @@ export function AlertsView({
 
   return (
     <div className="space-y-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h2 className="text-lg font-semibold text-slate-900">
             Sensor-Fusion Alerts & Diagnostics Guardrail
@@ -119,7 +127,7 @@ export function AlertsView({
       </section>
 
       {visibleAlerts.length === 0 ? (
-        <section className="rounded-xl border border-slate-200 bg-white p-10 text-center">
+        <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-10 text-center">
           <CheckCircle2 className="w-8 h-8 text-green-600 mx-auto" />
           <h3 className="text-base font-semibold text-slate-900 mt-3">
             {alerts.length === 0
@@ -335,7 +343,7 @@ export function AlertsView({
                       <button
                         type="button"
                         onClick={() => submitResolve(alert.id)}
-                        className="rounded-lg bg-[#14532D] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#166534] cursor-pointer"
+                        className="rounded-full bg-[#14532D] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0B2B18] transition-colors cursor-pointer"
                       >
                         Confirm Resolve
                       </button>
@@ -384,6 +392,82 @@ export function AlertsView({
                       <span>Explain with AI</span>
                     </button>
 
+                    {!isResolved && (() => {
+                      const waText = formatWhatsAppAlertMessage({
+                        houseName: farm.name,
+                        severity: alert.severity === 'critical' ? 'Critical' : alert.severity === 'warning' ? 'Warning' : 'Info',
+                        alertType: alert.title,
+                        summary: `${alert.triggerValue}${alert.sensorsRead ? ` · ${alert.sensorsRead}` : ''}`,
+                        recommendation: alert.combinedRecommendation ?? alert.message,
+                      });
+                      const waWebHref = buildWhatsAppWebUrl(farm.whatsappNumber, waText);
+                      const fb = waFeedbackById[alert.id];
+                      return (
+                        <>
+                          {onSendAlertWhatsApp && (
+                            <button
+                              type="button"
+                              disabled={waSendingId === alert.id}
+                              onClick={() => {
+                                setWaSendingId(alert.id);
+                                void onSendAlertWhatsApp(alert)
+                                  .then((res) => {
+                                    if (!res) return;
+                                    setWaFeedbackById((prev) => ({
+                                      ...prev,
+                                      [alert.id]: {
+                                        text: res.message,
+                                        dryRun: res.dry_run,
+                                      },
+                                    }));
+                                  })
+                                  .catch((err) => {
+                                    setWaFeedbackById((prev) => ({
+                                      ...prev,
+                                      [alert.id]: {
+                                        text: err instanceof Error ? err.message : 'WhatsApp send failed.',
+                                        error: true,
+                                      },
+                                    }));
+                                  })
+                                  .finally(() => setWaSendingId(null));
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100/70 disabled:opacity-60 cursor-pointer"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              <span>{waSendingId === alert.id ? 'Sending…' : 'Send via WhatsApp'}</span>
+                            </button>
+                          )}
+
+                          <a
+                            href={waWebHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Share via WhatsApp Web</span>
+                          </a>
+
+                          {fb && (
+                            <span
+                              role="status"
+                              className={`basis-full rounded-md border px-2.5 py-1.5 text-[11px] font-medium ${
+                                fb.error
+                                  ? 'border-red-200 bg-red-50 text-red-700'
+                                  : fb.dryRun
+                                  ? 'border-amber-200 bg-amber-50 text-amber-900'
+                                  : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                              }`}
+                            >
+                              {fb.dryRun ? '[SIMULATED / DRY RUN] ' : ''}
+                              {fb.text}
+                            </span>
+                          )}
+                        </>
+                      );
+                    })()}
+
                     {!isResolved && !isAcknowledged && (
                       <button
                         type="button"
@@ -401,7 +485,7 @@ export function AlertsView({
                           setResolvingId(alert.id);
                           setNoteText('');
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#14532D] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#166534] cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-full bg-[#14532D] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0B2B18] transition-colors cursor-pointer"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>Resolve</span>

@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowLeft,
   Bell,
   Bot,
   Camera,
+  Eye,
+  EyeOff,
   LayoutDashboard,
   LogIn,
   LogOut,
@@ -34,7 +37,8 @@ import type {
   UploadedMediaMeta,
   VisionAnalysis,
 } from './types';
-import { analyzeRealMediaFrames, fetchApiHealth, sendAssistantMessage } from './lib/api';
+import { analyzeRealMediaFrames, fetchApiHealth, sendAssistantMessage, sendWhatsAppNotification } from './lib/api';
+import { normalizeWhatsAppPhone, shouldDispatchWhatsAppAlert, WhatsAppCooldownTracker } from './lib/whatsapp';
 import {
   autoResolveClearedAlerts,
   calculateTHI,
@@ -63,7 +67,24 @@ import {
   validateMediaFile,
   waitForVideoReady,
 } from './lib/videoFrames';
-import { hashPassword, loadDatabase, saveDatabase } from './lib/storage';
+import {
+  createStorageRepository,
+  hashPassword,
+  loadDatabase,
+  resolveStorageBackendMode,
+  saveDatabase,
+  storageModeLabel,
+} from './lib/storage';
+import {
+  classifySupabaseAuthError,
+  getSupabaseClient,
+  hasSharedDemoCredentials,
+  isSupabaseConfigured,
+  signInWithSharedDemoAccount,
+  signInWithSupabase,
+  signOutFromSupabase,
+  signUpWithSupabase,
+} from './lib/supabase';
 import { isRateLimitError } from './lib/rateLimit';
 import { DashboardView } from './components/DashboardView';
 import { MonitoringView } from './components/MonitoringView';
@@ -71,6 +92,8 @@ import { EnvironmentView } from './components/EnvironmentView';
 import { AlertsView } from './components/AlertsView';
 import { AssistantView } from './components/AssistantView';
 import { SettingsView } from './components/SettingsView';
+import { LandingPage } from './components/LandingPage';
+import { InteractiveEmeraldSurface } from './components/InteractiveEmeraldSurface';
 
 const NAV_ITEMS: Array<{
   id: AppPage;
@@ -91,6 +114,8 @@ export default function App() {
   const [activePage, setActivePage] = useState<AppPage>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
+  const [whatsappConfigured, setWhatsappConfigured] = useState(false);
+  const whatsappAutoCooldownRef = useRef(new WhatsAppCooldownTracker());
 
   // Live CCTV station shared state (persists seamlessly across Overview & Live CCTV tabs)
   const [streamSource, setStreamSource] = useState<StreamSourceKind | null>(null);
@@ -115,6 +140,8 @@ export default function App() {
   const streamUrlRef = useRef<string | null>(null);
   const webcamStreamRef = useRef<MediaStream | null>(null);
   const dbRef = useRef(db);
+  const activeUserIdForSyncRef = useRef<string | null>(db.activeUserId);
+  activeUserIdForSyncRef.current = db.activeUserId;
 
   // Synchronized CSV / JSON Sensor Replay state
   const [replayRows, setReplayRows] = useState<ParsedReadingRow[]>([]);
@@ -137,18 +164,26 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Onboarding auth state
-  const [onboardMode, setOnboardMode] = useState<'signup' | 'login'>(() =>
-    db.users.length > 0 ? 'login' : 'signup'
-  );
+  const [unauthScreen, setUnauthScreen] = useState<'landing' | 'auth'>('landing');
+  const [onboardMode, setOnboardMode] = useState<'signup' | 'login'>('login');
   const [onboardName, setOnboardName] = useState('');
   const [onboardEmail, setOnboardEmail] = useState('');
   const [onboardPassword, setOnboardPassword] = useState('');
-  const [onboardFarmName, setOnboardFarmName] = useState('');
-  const [onboardLocation, setOnboardLocation] = useState('');
-  const [onboardFlockType, setOnboardFlockType] = useState<Farm['flockType']>('Broiler');
-  const [onboardFlockSize, setOnboardFlockSize] = useState(4000);
-  const [onboardFlockAge, setOnboardFlockAge] = useState(14);
+  const [showOnboardPassword, setShowOnboardPassword] = useState(false);
   const [onboardError, setOnboardError] = useState<string | null>(null);
+  const [onboardNotice, setOnboardNotice] = useState<string | null>(null);
+  const [onboardSubmitting, setOnboardSubmitting] = useState(false);
+  const [onboardRateLimited, setOnboardRateLimited] = useState(false);
+  const [hasSupabaseSession, setHasSupabaseSession] = useState(false);
+  const supabaseEnabled = useMemo(() => isSupabaseConfigured(), []);
+  const storageMode = useMemo(
+    () => resolveStorageBackendMode(supabaseEnabled, hasSupabaseSession),
+    [supabaseEnabled, hasSupabaseSession]
+  );
+  const storageRepo = useMemo(
+    () => createStorageRepository(supabaseEnabled ? getSupabaseClient() : null, hasSupabaseSession),
+    [supabaseEnabled, hasSupabaseSession]
+  );
 
   const toastTimerRef = useRef<number | null>(null);
   const showToast = useCallback((msg: string) => {
@@ -175,8 +210,182 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchApiHealth().then((status) => setGeminiConfigured(status.geminiConfigured));
+    fetchApiHealth().then((status) => {
+      setGeminiConfigured(status.geminiConfigured);
+      setWhatsappConfigured(status.whatsappConfigured);
+    });
   }, []);
+
+  // Hydrate authenticated Supabase session into local workspace state when configured
+  useEffect(() => {
+    if (!supabaseEnabled) return;
+    const client = getSupabaseClient();
+    if (!client) return;
+
+    const hydrateSupabaseUser = (sbUser: {
+      id: string;
+      email?: string;
+      created_at?: string;
+      user_metadata?: Record<string, unknown>;
+    }) => {
+      const meta = sbUser.user_metadata ?? {};
+      const fullName =
+        String(meta.full_name || meta.name || '').trim() ||
+        (sbUser.email ? sbUser.email.split('@')[0] : 'Farm Manager');
+      const houseName = String(meta.house_name || '').trim() || `${fullName.split(' ')[0]}'s Poultry House`;
+      const houseLocation = String(meta.house_location || '').trim() || DEMO_FARM_DEFAULTS.location;
+      const flockType: Farm['flockType'] =
+        meta.flock_type === 'Layer' || meta.flock_type === 'Pullet' ? meta.flock_type : 'Broiler';
+      const flockSize = Math.max(100, Number(meta.flock_size) || 4000);
+      const flockAgeDays = Math.min(56, Math.max(1, Number(meta.flock_age_days) || 14));
+      const nowIso = sbUser.created_at || new Date().toISOString();
+
+      setDb((prev) => {
+        const exists = prev.users.some((u) => u.id === sbUser.id);
+        const userFarmsExisting = prev.farms.filter((f) => f.userId === sbUser.id);
+        const nextUsers = exists
+          ? prev.users
+          : [
+              ...prev.users,
+              {
+                id: sbUser.id,
+                name: fullName,
+                email: sbUser.email || DEMO_FARM_DEFAULTS.userEmail,
+                role: 'Farm Manager',
+                passwordHash: 'supabase_auth',
+                createdAt: nowIso,
+              },
+            ];
+        const starterFarm: Farm | null =
+          userFarmsExisting.length > 0
+            ? null
+            : {
+                id: `farm_${sbUser.id.slice(0, 8)}`,
+                userId: sbUser.id,
+                name: houseName,
+                location: houseLocation,
+                flockType,
+                flockSize,
+                flockAgeDays,
+                thresholdMode: 'auto_age_curve',
+                lightState: 'lights_on',
+                thresholds: {
+                  minTempWarningC: flockType === 'Layer' ? 20.0 : 22.0,
+                  maxTempWarningC: flockType === 'Layer' ? 27.5 : 29.0,
+                  criticalTempC: flockType === 'Layer' ? 31.0 : 32.5,
+                  maxHumidityWarningPct: 70,
+                  lowActivitySensitivity: 'medium',
+                  alertCooldownMinutes: 5,
+                  recoveryDeadbandC: 1.0,
+                },
+                createdAt: nowIso,
+              };
+        return {
+          ...prev,
+          users: nextUsers,
+          activeUserId: sbUser.id,
+          farms: starterFarm ? [...prev.farms, starterFarm] : prev.farms,
+          activeFarmByUser: starterFarm
+            ? { ...prev.activeFarmByUser, [sbUser.id]: starterFarm.id }
+            : prev.activeFarmByUser,
+        };
+      });
+    };
+
+    void client.auth.getSession().then(({ data }) => {
+      const hasSession = Boolean(data.session?.user);
+      setHasSupabaseSession(hasSession);
+      if (data.session?.user) {
+        hydrateSupabaseUser(data.session.user);
+      }
+    });
+
+    const { data: sub } = client.auth.onAuthStateChange((event, session) => {
+      const hasSession = Boolean(session?.user);
+      setHasSupabaseSession(hasSession);
+      if (session?.user && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'INITIAL_SESSION')) {
+        hydrateSupabaseUser(session.user);
+      }
+    });
+
+    return () => {
+      sub.subscription.unsubscribe();
+    };
+  }, [supabaseEnabled]);
+
+  // Load persisted Supabase workspace when authenticated with a real Supabase session
+  useEffect(() => {
+    if (storageMode !== 'supabase' || !activeUserIdForSyncRef.current) return;
+    let cancelled = false;
+    const uid = activeUserIdForSyncRef.current;
+    void storageRepo.loadUserWorkspace(uid).then((remote) => {
+      if (cancelled || !remote) return;
+      setDb((prev) => {
+        const nextUsers = remote.profile
+          ? prev.users.some((u) => u.id === uid)
+            ? prev.users.map((u) =>
+                u.id === uid
+                  ? {
+                      ...u,
+                      name: remote.profile!.name,
+                      email: remote.profile!.email || u.email,
+                      role: remote.profile!.role,
+                    }
+                  : u
+              )
+            : [
+                ...prev.users,
+                {
+                  id: uid,
+                  name: remote.profile.name,
+                  email: remote.profile.email,
+                  role: remote.profile.role,
+                  passwordHash: 'supabase_auth',
+                  createdAt: new Date().toISOString(),
+                },
+              ]
+          : prev.users;
+
+        const hasRemoteFarms = remote.farms.length > 0;
+        const activeFarmCandidate = prev.activeFarmByUser[uid];
+        const nextActiveFarm = hasRemoteFarms
+          ? remote.farms.some((f) => f.id === activeFarmCandidate)
+            ? activeFarmCandidate
+            : remote.farms[0].id
+          : activeFarmCandidate;
+
+        return {
+          ...prev,
+          users: nextUsers,
+          ...(hasRemoteFarms
+            ? {
+                farms: [...prev.farms.filter((f) => f.userId !== uid), ...remote.farms],
+                activeFarmByUser: {
+                  ...prev.activeFarmByUser,
+                  [uid]: nextActiveFarm,
+                },
+                sensorReadings: [
+                  ...prev.sensorReadings.filter((r) => r.userId !== uid),
+                  ...remote.sensorReadings,
+                ],
+                analyses: [
+                  ...prev.analyses.filter((a) => a.userId !== uid),
+                  ...remote.analyses,
+                ],
+                alerts: [...prev.alerts.filter((al) => al.userId !== uid), ...remote.alerts],
+              }
+            : {}),
+          conversations: [
+            ...prev.conversations.filter((c) => c.userId !== uid),
+            ...remote.conversations,
+          ],
+        };
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [storageMode, storageRepo]);
 
   // Online / Offline resilience listener + auto-flush queued readings on reconnect
   useEffect(() => {
@@ -308,7 +517,8 @@ export default function App() {
             confidenceLevel: 'low' as const,
             fusionActive: false,
             missingInputs: ['vision', 'sensor'] as Array<'vision' | 'sensor'>,
-            cameraSaw: 'No camera frame analyzed yet.',
+            cameraSaw:
+              'Vision data pending — upload media or enable camera to unlock correlated behavioral + environmental insights.',
             sensorsRead: 'No environmental sensor reading yet.',
             recommendation: 'Sign in to activate live monitoring.',
             nonDiagnosticNote: '',
@@ -543,10 +753,12 @@ export default function App() {
           if (videoEl.readyState < 2 || videoEl.videoWidth === 0) {
             await waitForVideoReady(videoEl, 10000);
           }
+          const isManualInspect = mode === 'manual_inspect';
           frame = captureFrameFromVideoElement(
             videoEl,
-            DEFAULT_FRAME_MAX_WIDTH,
-            `CAM-01 · ${tsLabel}`
+            isManualInspect ? ANALYSIS_IMAGE_MAX_WIDTH : DEFAULT_FRAME_MAX_WIDTH,
+            `CAM-01 · ${tsLabel}`,
+            isManualInspect ? ANALYSIS_IMAGE_QUALITY : undefined
           );
         }
 
@@ -773,6 +985,48 @@ export default function App() {
 
         const reconciledAlerts = autoResolveClearedAlerts(reading, activeFarm, prev.alerts);
         const newAlerts = evaluateCorrelatedAlerts(latestAnalysis, reading, activeFarm, reconciledAlerts);
+        if (storageMode === 'supabase' && !isOffline) {
+          void storageRepo.syncReading(reading);
+          newAlerts.forEach((al) => {
+            void storageRepo.syncAlert(al);
+          });
+        }
+        // Non-blocking background WhatsApp auto-dispatch (honors per-house settings + cooldown)
+        if (activeFarm.whatsappEnabled && activeFarm.whatsappNumber && newAlerts.length > 0) {
+          const phoneCheck = normalizeWhatsAppPhone(activeFarm.whatsappNumber);
+          if (phoneCheck.ok) {
+            const minSev = activeFarm.whatsappMinSeverity === 'Warning' ? 'Warning' : 'Critical';
+            for (const al of newAlerts) {
+              if (
+                al.status === 'active' &&
+                shouldDispatchWhatsAppAlert(al.severity, minSev) &&
+                whatsappAutoCooldownRef.current.canSend(activeFarm.id, al.title)
+              ) {
+                whatsappAutoCooldownRef.current.recordSend(activeFarm.id, al.title);
+                void sendWhatsAppNotification({
+                  house_id: activeFarm.id,
+                  to_phone: phoneCheck.e164,
+                  house_name: activeFarm.name,
+                  severity: al.severity === 'critical' ? 'Critical' : 'Warning',
+                  alert_type: al.title,
+                  summary: `${al.triggerValue}${al.sensorsRead ? ` · ${al.sensorsRead}` : ''}`,
+                  recommendation: al.combinedRecommendation ?? al.message,
+                  mode: 'text',
+                })
+                  .then((res) => {
+                    if (res.delivered) {
+                      showToast(`WhatsApp alert sent for "${al.title}".`);
+                    } else if (res.dry_run) {
+                      showToast(`WhatsApp dry-run logged for "${al.title}" (SIMULATED).`);
+                    }
+                  })
+                  .catch((err) => {
+                    console.warn('[AgriWatch WhatsApp] Auto-dispatch skipped:', err);
+                  });
+              }
+            }
+          }
+        }
         if (reading.sensorHealth && reading.sensorHealth !== 'ok') {
           showToast(`${sensorHealthLabel(reading.sensorHealth)} — environmental alerts suppressed`);
         } else if (newAlerts.length > 0) {
@@ -794,7 +1048,7 @@ export default function App() {
         };
       });
     },
-    [activeFarm, activeUser, latestAnalysis, isOffline, showToast]
+    [activeFarm, activeUser, latestAnalysis, isOffline, showToast, storageMode, storageRepo]
   );
 
   const handleInjectFault = useCallback(
@@ -1112,6 +1366,19 @@ export default function App() {
               : c
           ),
         }));
+        if (storageMode === 'supabase') {
+          void storageRepo
+            .ensureChatThread({
+              houseId: activeFarm.id,
+              userId: activeUser.id,
+              title: retryPromptText.slice(0, 48),
+            })
+            .then((threadId) => {
+              if (threadId) {
+                return storageRepo.syncChatMessage(threadId, activeUser.id, assistantMsg);
+              }
+            });
+        }
         setLastFailedPrompt(null);
       } catch (err) {
         if (
@@ -1159,7 +1426,7 @@ export default function App() {
         }
       }
     },
-    [activeFarm, activeUser, farmReadings, farmAnalyses, correlationInsight, activeAlerts]
+    [activeFarm, activeUser, farmReadings, farmAnalyses, correlationInsight, activeAlerts, storageMode, storageRepo]
   );
 
   const handleSendAssistantMessage = useCallback(
@@ -1206,9 +1473,23 @@ export default function App() {
         };
       });
 
+      if (storageMode === 'supabase') {
+        void storageRepo
+          .ensureChatThread({
+            houseId: activeFarm.id,
+            userId: activeUser.id,
+            title: trimmed.slice(0, 48),
+          })
+          .then((threadId) => {
+            if (threadId) {
+              return storageRepo.syncChatMessage(threadId, activeUser.id, userMsg);
+            }
+          });
+      }
+
       await dispatchAssistantRequest(updatedThread, trimmed);
     },
-    [activeFarm, activeUser, activeConversation?.messages, assistantSending, dispatchAssistantRequest]
+    [activeFarm, activeUser, activeConversation?.messages, assistantSending, dispatchAssistantRequest, storageMode, storageRepo]
   );
 
   const handleRetryLastMessage = useCallback(async () => {
@@ -1306,7 +1587,16 @@ export default function App() {
     patch: Partial<
       Pick<
         Farm,
-        'name' | 'location' | 'flockType' | 'flockSize' | 'flockAgeDays' | 'thresholdMode' | 'lightState'
+        | 'name'
+        | 'location'
+        | 'flockType'
+        | 'flockSize'
+        | 'flockAgeDays'
+        | 'thresholdMode'
+        | 'lightState'
+        | 'whatsappEnabled'
+        | 'whatsappNumber'
+        | 'whatsappMinSeverity'
       >
     >
   ) => {
@@ -1320,6 +1610,9 @@ export default function App() {
       const nextFarms = prev.farms.map((f) => (f.id === farmId ? { ...f, ...safePatch } : f));
       const updatedFarm = nextFarms.find((f) => f.id === farmId);
       if (!updatedFarm) return { ...prev, farms: nextFarms };
+      if (storageMode === 'supabase' && !isOffline) {
+        void storageRepo.syncHouse(updatedFarm);
+      }
       const eff = resolveEffectiveThresholds(updatedFarm);
       const nextReadings = prev.sensorReadings.map((r) =>
         r.farmId === farmId && r.userId === updatedFarm.userId
@@ -1422,8 +1715,8 @@ export default function App() {
     flockSize?: number;
     flockAgeDays?: number;
   }): string | null => {
-    if (!params.name || !params.email || params.password.length < 4) {
-      return 'Provide a name, email, and password (at least 4 characters).';
+    if (!params.name || !params.email || params.password.length < 6) {
+      return 'Provide your full name, a valid email, and a password (min. 6 characters).';
     }
     const normalized = params.email.toLowerCase();
     if (db.users.some((u) => u.email.toLowerCase() === normalized)) {
@@ -1481,19 +1774,45 @@ export default function App() {
     setDb((prev) => ({
       ...prev,
       sensorReadings: [...prev.sensorReadings, ...bundle.readings],
-      analyses: [bundle.analysis, ...prev.analyses.slice(0, 24)],
       alerts: [...bundle.alerts, ...prev.alerts],
     }));
     showToast(
-      `Loaded SIMULATED sample telemetry (${bundle.readings.length} readings) & ${bundle.alerts.length} active sensor-fusion alert${bundle.alerts.length === 1 ? '' : 's'}.`
+      `Loaded SIMULATED sample telemetry (${bundle.readings.length} readings) & ${bundle.alerts.length} environmental alert${bundle.alerts.length === 1 ? '' : 's'}.`
     );
   }, [activeFarm, activeUser, showToast]);
 
-  const handleOpenDemoWorkspace = useCallback(() => {
+  const handleOpenDemoWorkspace = useCallback(async () => {
+    if (supabaseEnabled && hasSharedDemoCredentials()) {
+      const result = await signInWithSharedDemoAccount();
+      if (result?.session?.user) {
+        setHasSupabaseSession(true);
+        setActivePage('dashboard');
+        showToast('Signed into shared Demo Farm account (Supabase Sync).');
+        return;
+      }
+    }
+
     const existingDemo = db.users.find((u) => u.email.toLowerCase() === DEMO_FARM_DEFAULTS.userEmail);
     if (existingDemo) {
       const demoFarm = db.farms.find((f) => f.userId === existingDemo.id);
       setDb((prev) => {
+        // Always scrub any legacy cached fake demo vision scans & their derived alerts
+        const fakeScanIds = new Set(
+          prev.analyses
+            .filter((a) => a.userId === existingDemo.id && a.id.startsWith('va_demo_'))
+            .map((a) => a.id)
+        );
+        const cleanAnalyses =
+          fakeScanIds.size > 0
+            ? prev.analyses.filter((a) => !fakeScanIds.has(a.id))
+            : prev.analyses;
+        const cleanAlerts =
+          fakeScanIds.size > 0
+            ? prev.alerts.filter(
+                (al) => !al.sourceAnalysisId || !fakeScanIds.has(al.sourceAnalysisId)
+              )
+            : prev.alerts;
+
         const hasReadings = demoFarm
           ? prev.sensorReadings.some((r) => r.farmId === demoFarm.id && r.userId === existingDemo.id)
           : false;
@@ -1504,14 +1823,19 @@ export default function App() {
             activeUserId: existingDemo.id,
             activeFarmByUser: { ...prev.activeFarmByUser, [existingDemo.id]: demoFarm.id },
             sensorReadings: [...prev.sensorReadings, ...bundle.readings],
-            analyses: [bundle.analysis, ...prev.analyses.slice(0, 24)],
-            alerts: [...bundle.alerts, ...prev.alerts],
+            analyses: cleanAnalyses,
+            alerts: [...bundle.alerts, ...cleanAlerts],
           };
         }
-        return { ...prev, activeUserId: existingDemo.id };
+        return {
+          ...prev,
+          activeUserId: existingDemo.id,
+          analyses: cleanAnalyses,
+          alerts: cleanAlerts,
+        };
       });
       setActivePage('dashboard');
-      showToast(`Opened ${DEMO_FARM_DEFAULTS.farmName} (SIMULATED sample data).`);
+      showToast(`Opened ${DEMO_FARM_DEFAULTS.farmName} (SIMULATED telemetry — no vision scans yet).`);
       return;
     }
 
@@ -1557,12 +1881,11 @@ export default function App() {
       farms: [...prev.farms, demoFarm],
       activeFarmByUser: { ...prev.activeFarmByUser, [userId]: demoFarm.id },
       sensorReadings: [...prev.sensorReadings, ...bundle.readings],
-      analyses: [bundle.analysis, ...prev.analyses.slice(0, 24)],
       alerts: [...bundle.alerts, ...prev.alerts],
     }));
     setActivePage('dashboard');
-    showToast(`Loaded ${DEMO_FARM_DEFAULTS.farmName} with SIMULATED telemetry & active alert.`);
-  }, [db.users, db.farms, showToast]);
+    showToast(`Loaded ${DEMO_FARM_DEFAULTS.farmName} with SIMULATED telemetry.`);
+  }, [db.users, db.farms, showToast, supabaseEnabled]);
 
   const handleSignup = (name: string, email: string, password: string): string | null =>
     createAccountAndFarm({ name, email, password });
@@ -1578,42 +1901,105 @@ export default function App() {
     return null;
   };
 
-  const handleSignOut = () => {
+  const handleSignOut = (targetScreen: 'landing' | 'auth' = 'landing') => {
     handleStopStream();
     setReplayActive(false);
+    if (supabaseEnabled) {
+      void signOutFromSupabase();
+    }
     setDb((prev) => ({ ...prev, activeUserId: null }));
-    setOnboardMode(db.users.length > 0 ? 'login' : 'signup');
+    setUnauthScreen(targetScreen);
+    setOnboardMode(targetScreen === 'auth' ? 'login' : db.users.length > 0 ? 'login' : 'signup');
     setOnboardError(null);
+    setOnboardNotice(null);
+    setOnboardRateLimited(false);
     setAssistantError(null);
     setLastFailedPrompt(null);
     setFocusReadingId(null);
     setFocusAnalysisId(null);
   };
 
-  const handleOnboardSubmit = (e: React.FormEvent) => {
+  const handleOnboardSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setOnboardError(null);
+    setOnboardNotice(null);
+    setOnboardRateLimited(false);
+
+    const trimmedName = onboardName.trim();
+    const trimmedEmail = onboardEmail.trim();
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    if (onboardMode === 'signup' && !trimmedName) {
+      setOnboardError('Please enter your full name.');
+      return;
+    }
+    if (!emailPattern.test(trimmedEmail)) {
+      setOnboardError('Please enter a valid email address.');
+      return;
+    }
+    if (!onboardPassword) {
+      setOnboardError('Please enter your password.');
+      return;
+    }
+    if (onboardMode === 'signup' && onboardPassword.length < 6) {
+      setOnboardError('Password must be at least 6 characters long.');
+      return;
+    }
+
+    if (supabaseEnabled) {
+      setOnboardSubmitting(true);
+      try {
+        if (onboardMode === 'signup') {
+          const result = await signUpWithSupabase({
+            fullName: trimmedName,
+            email: trimmedEmail,
+            password: onboardPassword,
+          });
+          if (result.needsEmailConfirmation) {
+            setOnboardNotice(
+              'Account created! Check your inbox for the confirmation link before signing in. (Supabase free tier limits confirmation emails to 2/hour — click "Try Demo Farm" anytime to explore immediately.)'
+            );
+            setOnboardPassword('');
+          } else if (result.user) {
+            setActivePage('dashboard');
+            showToast(`Signed in as ${trimmedName || result.user.email}`);
+            setOnboardName('');
+            setOnboardEmail('');
+            setOnboardPassword('');
+          }
+        } else {
+          const result = await signInWithSupabase(trimmedEmail, onboardPassword);
+          if (result.user) {
+            setActivePage('dashboard');
+            showToast(`Signed in as ${result.user.email}`);
+            setOnboardEmail('');
+            setOnboardPassword('');
+          }
+        }
+      } catch (err) {
+        const info = classifySupabaseAuthError(err);
+        setOnboardError(info.message);
+        setOnboardRateLimited(info.isEmailRateLimit);
+      } finally {
+        setOnboardSubmitting(false);
+      }
+      return;
+    }
+
     if (onboardMode === 'signup') {
       const err = createAccountAndFarm({
-        name: onboardName.trim(),
-        email: onboardEmail.trim(),
+        name: trimmedName,
+        email: trimmedEmail,
         password: onboardPassword,
-        farmName: onboardFarmName,
-        location: onboardLocation,
-        flockType: onboardFlockType,
-        flockSize: onboardFlockSize,
-        flockAgeDays: onboardFlockAge,
       });
       if (err) setOnboardError(err);
       else {
         setOnboardName('');
         setOnboardEmail('');
         setOnboardPassword('');
-        setOnboardFarmName('');
-        setOnboardLocation('');
       }
     } else {
-      const err = handleLogin(onboardEmail.trim(), onboardPassword);
+      const err = handleLogin(trimmedEmail, onboardPassword);
       if (err) setOnboardError(err);
       else {
         setOnboardEmail('');
@@ -1622,244 +2008,290 @@ export default function App() {
     }
   };
 
+  const openAuthScreen = (mode: 'login' | 'signup') => {
+    setOnboardMode(mode);
+    setOnboardError(null);
+    setOnboardNotice(null);
+    setOnboardRateLimited(false);
+    setUnauthScreen('auth');
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  };
+
   if (!activeUser) {
+    if (unauthScreen === 'landing') {
+      return (
+        <LandingPage
+          onOpenSignIn={() => openAuthScreen('login')}
+          onOpenSignUp={() => openAuthScreen('signup')}
+          onTryDemoFarm={handleOpenDemoWorkspace}
+        />
+      );
+    }
+
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4 sm:p-6">
-        <div className="w-full max-w-4xl grid grid-cols-1 lg:grid-cols-12 rounded-2xl border border-slate-200 bg-white overflow-hidden">
-          <div className="lg:col-span-5 bg-[#14532D] text-white p-8 flex flex-col justify-between gap-8">
+      <InteractiveEmeraldSurface
+        variant="hero"
+        className="min-h-screen w-full"
+      >
+        <div className="min-h-screen w-full flex items-center justify-center p-3 sm:p-6">
+          <div className="relative z-10 w-full max-w-4xl grid grid-cols-1 lg:grid-cols-12 rounded-3xl border border-white/25 bg-white shadow-[0_24px_70px_-20px_rgba(7,29,16,0.55)] overflow-hidden">
+          <div className="lg:col-span-5 bg-[#0B2B18] text-white p-6 sm:p-9 flex flex-col justify-between gap-6">
             <div className="space-y-4">
               <div className="flex items-center gap-2.5">
-                <span className="w-9 h-9 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
+                <span className="w-9 h-9 rounded-xl bg-emerald-400/15 border border-emerald-300/25 flex items-center justify-center shrink-0">
                   <ShieldCheck className="w-5 h-5 text-emerald-300" />
                 </span>
                 <span className="font-display text-xl font-bold tracking-tight">AgriWatch AI</span>
               </div>
-              <h1 className="font-display text-2xl font-semibold leading-snug">
-                Continuous AI CCTV monitoring & sensor fusion for poultry houses.
+              <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-[-0.025em] leading-[1.12]">
+                Calm telemetry for your flock,{' '}
+                <em className="font-serif-editorial italic font-normal text-[1.14em] text-emerald-200">
+                  synced everywhere.
+                </em>
               </h1>
-              <p className="text-sm text-emerald-100/85 leading-relaxed">
-                Stream a looping coop video or live webcam on CAM-01, fuse Gemini Vision posture and dropping checks with live temperature/humidity sensors, and receive correlated early-warning alerts.
+              <p className="hidden sm:block text-sm text-emerald-100/80 leading-relaxed">
+                Stream a looping coop video or live webcam on CAM-01, fuse Gemini Vision checks with live temperature/humidity sensors, and receive correlated early-warning alerts.
               </p>
             </div>
-            <div className="text-xs text-emerald-100/75 space-y-1.5 border-t border-white/15 pt-4">
+            <div className="hidden lg:block text-xs text-emerald-100/70 space-y-1.5 border-t border-white/12 pt-4">
               <p>Each account isolates its own poultry houses, snapshots, readings, and alerts.</p>
               <p>Early-warning decision support only — never diagnoses disease or replaces veterinary care.</p>
             </div>
           </div>
 
-          <div className="lg:col-span-7 p-6 sm:p-8 flex flex-col justify-center">
-            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg mb-6 w-fit">
+          <div className="lg:col-span-7 p-5 sm:p-9 flex flex-col justify-center bg-white">
+            <div className="mb-4">
               <button
                 type="button"
                 onClick={() => {
-                  setOnboardMode('signup');
+                  setUnauthScreen('landing');
                   setOnboardError(null);
+                  setOnboardNotice(null);
                 }}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md cursor-pointer transition-colors ${
-                  onboardMode === 'signup' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-                }`}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-500 hover:text-[#14532D] transition-colors cursor-pointer"
               >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span>Create Account</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setOnboardMode('login');
-                  setOnboardError(null);
-                }}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md cursor-pointer transition-colors ${
-                  onboardMode === 'login' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-                }`}
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>Sign In</span>
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back to overview</span>
               </button>
             </div>
+            <div className="mb-5">
+              <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 bg-[#F3F7F4] border border-gray-200/70 rounded-full w-full sm:w-fit" role="tablist" aria-label="Authentication mode">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={onboardMode === 'login'}
+                  onClick={() => {
+                    setOnboardMode('login');
+                    setOnboardError(null);
+                    setOnboardNotice(null);
+                    setOnboardRateLimited(false);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 sm:py-1.5 text-xs font-semibold rounded-full cursor-pointer transition-all whitespace-nowrap ${
+                    onboardMode === 'login' ? 'bg-white text-[#0B2B18] shadow-sm' : 'text-gray-600 hover:text-[#0B2B18]'
+                  }`}
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Sign In</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={onboardMode === 'signup'}
+                  onClick={() => {
+                    setOnboardMode('signup');
+                    setOnboardError(null);
+                    setOnboardNotice(null);
+                    setOnboardRateLimited(false);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 sm:py-1.5 text-xs font-semibold rounded-full cursor-pointer transition-all whitespace-nowrap ${
+                    onboardMode === 'signup' ? 'bg-white text-[#0B2B18] shadow-sm' : 'text-gray-600 hover:text-[#0B2B18]'
+                  }`}
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>Create Account</span>
+                </button>
+              </div>
+            </div>
 
-            <form onSubmit={handleOnboardSubmit} className="space-y-4">
+            <form onSubmit={handleOnboardSubmit} noValidate className="space-y-4">
               <div>
-                <h2 className="text-lg font-semibold text-slate-900">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-xl font-bold tracking-[-0.02em] text-[#0B2B18]">
+                    {onboardMode === 'signup' ? 'Create your account' : 'Welcome back'}
+                  </h2>
+                  <span className="inline-flex items-center rounded-full border border-gray-200 bg-[#F8FAF9] px-2.5 py-0.5 text-[11px] font-medium text-gray-600 whitespace-nowrap shrink-0">
+                    {supabaseEnabled ? 'Supabase Sync' : 'Local Demo Mode'}
+                  </span>
+                </div>
+                <p className="text-xs text-gray-500 mt-0.5">
                   {onboardMode === 'signup'
-                    ? 'Set up your account & first poultry house'
-                    : 'Sign in to your monitoring station'}
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {onboardMode === 'signup'
-                    ? 'Start clean with zero fake data—connect CAM-01 and sensor readings once inside.'
-                    : 'Access your isolated poultry houses, snapshots, and correlated alerts.'}
+                    ? 'Quick setup — customize your poultry house details after signing in.'
+                    : 'Access your poultry houses, snapshots, and alerts.'}
                 </p>
               </div>
 
-              {onboardMode === 'signup' && (
-                <div className="space-y-1">
-                  <label htmlFor="onboard-name" className="block text-xs font-medium text-slate-700">
-                    Full Name
-                  </label>
-                  <input
-                    id="onboard-name"
-                    type="text"
-                    required
-                    value={onboardName}
-                    onChange={(e) => setOnboardName(e.target.value)}
-                    placeholder="e.g., Demo Farm Manager"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
-                  />
-                </div>
-              )}
+              <div className="space-y-3.5">
+                {onboardMode === 'signup' && (
+                  <div className="space-y-1">
+                    <label htmlFor="onboard-name" className="block text-xs font-medium text-gray-700">
+                      Full Name
+                    </label>
+                    <input
+                      id="onboard-name"
+                      type="text"
+                      required
+                      autoComplete="name"
+                      value={onboardName}
+                      onChange={(e) => setOnboardName(e.target.value)}
+                      placeholder="e.g., Demo Farm Manager"
+                      className="w-full rounded-xl border border-gray-200 bg-[#F8FAF9]/60 px-3.5 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/25 focus:border-[#15803D] transition-colors"
+                    />
+                  </div>
+                )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label htmlFor="onboard-email" className="block text-xs font-medium text-slate-700">
-                    Email Address
+                  <label htmlFor="onboard-email" className="block text-xs font-medium text-gray-700">
+                    Email
                   </label>
                   <input
                     id="onboard-email"
                     type="email"
                     required
+                    autoComplete="email"
                     value={onboardEmail}
                     onChange={(e) => setOnboardEmail(e.target.value)}
                     placeholder={DEMO_FARM_DEFAULTS.userEmail}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
+                    className="w-full rounded-xl border border-gray-200 bg-[#F8FAF9]/60 px-3.5 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/25 focus:border-[#15803D] transition-colors"
                   />
                 </div>
+
                 <div className="space-y-1">
-                  <label htmlFor="onboard-password" className="block text-xs font-medium text-slate-700">
-                    Password
-                  </label>
-                  <input
-                    id="onboard-password"
-                    type="password"
-                    required
-                    minLength={4}
-                    value={onboardPassword}
-                    onChange={(e) => setOnboardPassword(e.target.value)}
-                    placeholder="Minimum 4 characters"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
-                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="onboard-password" className="block text-xs font-medium text-gray-700">
+                      Password
+                    </label>
+                    {onboardMode === 'signup' && (
+                      <span className="text-[11px] text-gray-500">Min. 6 characters</span>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <input
+                      id="onboard-password"
+                      type={showOnboardPassword ? 'text' : 'password'}
+                      required
+                      autoComplete={onboardMode === 'signup' ? 'new-password' : 'current-password'}
+                      minLength={onboardMode === 'signup' ? 6 : undefined}
+                      value={onboardPassword}
+                      onChange={(e) => setOnboardPassword(e.target.value)}
+                      placeholder={onboardMode === 'signup' ? 'Create a password' : 'Enter your password'}
+                      className="w-full rounded-xl border border-gray-200 bg-[#F8FAF9]/60 pl-3.5 pr-10 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/25 focus:border-[#15803D] transition-colors"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowOnboardPassword((prev) => !prev)}
+                      aria-label={showOnboardPassword ? 'Hide password' : 'Show password'}
+                      className="absolute inset-y-0 right-0 px-3 flex items-center text-gray-400 hover:text-[#0B2B18] cursor-pointer"
+                    >
+                      {showOnboardPassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
                 </div>
               </div>
 
-              {onboardMode === 'signup' && (
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-                  <p className="text-xs font-semibold text-slate-800">First Poultry House</p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label htmlFor="onboard-farm" className="block text-xs text-slate-600">
-                        House Name
-                      </label>
-                      <input
-                        id="onboard-farm"
-                        type="text"
-                        required
-                        value={onboardFarmName}
-                        onChange={(e) => setOnboardFarmName(e.target.value)}
-                        placeholder={DEMO_FARM_DEFAULTS.farmName}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label htmlFor="onboard-loc" className="block text-xs text-slate-600">
-                        Location / Wing
-                      </label>
-                      <input
-                        id="onboard-loc"
-                        type="text"
-                        value={onboardLocation}
-                        onChange={(e) => setOnboardLocation(e.target.value)}
-                        placeholder={DEMO_FARM_DEFAULTS.location}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label htmlFor="onboard-type" className="block text-xs text-slate-600">
-                        Flock Type
-                      </label>
-                      <select
-                        id="onboard-type"
-                        value={onboardFlockType}
-                        onChange={(e) => setOnboardFlockType(e.target.value as Farm['flockType'])}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
-                      >
-                        <option value="Broiler">Broiler</option>
-                        <option value="Layer">Layer</option>
-                        <option value="Pullet">Pullet</option>
-                      </select>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="space-y-1">
-                        <label htmlFor="onboard-size" className="block text-xs text-slate-600">
-                          Flock Size
-                        </label>
-                        <input
-                          id="onboard-size"
-                          type="number"
-                          min={100}
-                          value={onboardFlockSize}
-                          onChange={(e) => setOnboardFlockSize(Number(e.target.value))}
-                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs tabular-nums"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label htmlFor="onboard-age" className="block text-xs text-slate-600">
-                          Age (days)
-                        </label>
-                        <input
-                          id="onboard-age"
-                          type="number"
-                          min={1}
-                          value={onboardFlockAge}
-                          onChange={(e) => setOnboardFlockAge(Number(e.target.value))}
-                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs tabular-nums"
-                        />
-                      </div>
-                    </div>
-                  </div>
+              {onboardNotice && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900 leading-relaxed"
+                >
+                  {onboardNotice}
                 </div>
               )}
 
               {onboardError && (
-                <p role="alert" className="text-xs font-medium text-red-600">
-                  {onboardError}
-                </p>
+                <div
+                  role="alert"
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
+                    onboardRateLimited
+                      ? 'border-amber-300 bg-amber-50 text-amber-900'
+                      : 'border-red-200 bg-red-50 text-red-700'
+                  }`}
+                >
+                  <p className="font-medium">{onboardError}</p>
+                  {onboardRateLimited && (
+                    <button
+                      type="button"
+                      onClick={handleOpenDemoWorkspace}
+                      className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-amber-700 px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-800 cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Open Try Demo Farm Instead</span>
+                    </button>
+                  )}
+                </div>
               )}
 
               <button
                 type="submit"
-                className="w-full rounded-lg bg-[#14532D] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#166534] transition-colors cursor-pointer"
+                disabled={onboardSubmitting}
+                className="w-full rounded-full bg-[#14532D] px-5 py-3 text-sm font-semibold text-white hover:bg-[#0B2B18] active:scale-[0.98] disabled:opacity-60 transition-all cursor-pointer shadow-sm"
               >
-                {onboardMode === 'signup' ? 'Create Workspace' : 'Sign In'}
+                {onboardSubmitting
+                  ? onboardMode === 'signup'
+                    ? 'Creating Account...'
+                    : 'Signing In...'
+                  : onboardMode === 'signup'
+                  ? 'Create Account'
+                  : 'Sign In'}
               </button>
+
+              <div className="relative py-1">
+                <div className="absolute inset-0 flex items-center" aria-hidden="true">
+                  <div className="w-full border-t border-gray-200" />
+                </div>
+                <div className="relative flex justify-center">
+                  <span className="bg-white px-3 text-xs font-medium text-gray-400">or</span>
+                </div>
+              </div>
 
               <button
                 type="button"
                 onClick={handleOpenDemoWorkspace}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-700/25 bg-emerald-50/80 px-4 py-2 text-xs font-medium text-[#14532D] hover:bg-emerald-100/80 transition-colors cursor-pointer"
+                className="w-full inline-flex items-center justify-center gap-2 rounded-full border border-emerald-200 bg-[#EDF7F0] px-5 py-2.5 text-sm font-semibold text-[#14532D] hover:bg-emerald-100/90 active:scale-[0.98] transition-all cursor-pointer"
               >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Load Sample Demo Data (SIMULATED)</span>
+                <Sparkles className="w-4 h-4 shrink-0" />
+                <span>Try Demo Farm (SIMULATED)</span>
               </button>
+              <p className="text-[11px] text-center text-gray-500">
+                Opens {DEMO_FARM_DEFAULTS.farmName} immediately with no signup required.
+              </p>
             </form>
           </div>
         </div>
-      </div>
+        </div>
+      </InteractiveEmeraldSurface>
     );
   }
 
   const pageTitle = NAV_ITEMS.find((n) => n.id === activePage)?.label ?? 'Overview';
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex">
+    <div className="min-h-screen bg-[#F8FAF9] text-[#0B2B18] flex">
       {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 bg-[#14532D] text-white border-r border-emerald-950/30 z-30">
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 bg-[#0B2B18] text-white border-r border-emerald-950/20 z-30">
         <div className="px-6 py-5 border-b border-white/10">
           <button
             type="button"
             onClick={() => setActivePage('dashboard')}
             className="flex items-center gap-2.5 text-left cursor-pointer"
           >
-            <span className="w-8 h-8 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
-              <ShieldCheck className="w-5 h-5 text-emerald-300" />
+            <span className="w-8 h-8 rounded-xl bg-emerald-400/15 border border-emerald-300/25 flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-4.5 h-4.5 text-emerald-300" />
             </span>
             <span className="font-display text-lg font-bold tracking-tight whitespace-nowrap">
               AgriWatch AI
@@ -1876,10 +2308,10 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActivePage(item.id)}
-                className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-full text-sm font-medium transition-all cursor-pointer whitespace-nowrap ${
                   isActive
-                    ? 'bg-white/15 text-white'
-                    : 'text-emerald-100/80 hover:bg-white/8 hover:text-white'
+                    ? 'bg-white text-[#0B2B18] font-semibold shadow-sm'
+                    : 'text-emerald-100/80 hover:bg-white/10 hover:text-white'
                 }`}
               >
                 <span className="flex items-center gap-3">
@@ -1887,7 +2319,7 @@ export default function App() {
                   <span>{item.label}</span>
                 </span>
                 {item.id === 'alerts' && activeAlerts.length > 0 && (
-                  <span className="font-mono text-[11px] font-semibold bg-red-500 text-white px-1.5 py-0.5 rounded tabular-nums">
+                  <span className="font-mono text-[11px] font-semibold bg-red-500 text-white px-2 py-0.5 rounded-full tabular-nums">
                     {activeAlerts.length}
                   </span>
                 )}
@@ -1896,20 +2328,36 @@ export default function App() {
           })}
         </nav>
 
-        <div className="px-5 py-4 border-t border-white/10 text-xs flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <p className="font-medium text-white truncate">{activeUser.name}</p>
-            <p className="text-emerald-200/75 truncate mt-0.5">{activeUser.role}</p>
-          </div>
-          <button
-            type="button"
-            onClick={handleSignOut}
-            aria-label="Sign out"
-            title="Sign out"
-            className="p-1.5 text-emerald-100/80 hover:text-white hover:bg-white/10 rounded-lg cursor-pointer shrink-0"
+        <div className="px-5 py-4 border-t border-white/10 space-y-2.5">
+          <div
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold tracking-wide uppercase ${
+              storageMode === 'supabase'
+                ? 'border-emerald-300/40 bg-emerald-400/15 text-emerald-100'
+                : 'border-amber-300/40 bg-amber-400/15 text-amber-100'
+            }`}
           >
-            <LogOut className="w-4 h-4" />
-          </button>
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                storageMode === 'supabase' ? 'bg-emerald-300' : 'bg-amber-300'
+              }`}
+            />
+            <span>{storageModeLabel(storageMode)}</span>
+          </div>
+          <div className="text-xs flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="font-medium text-white truncate">{activeUser.name}</p>
+              <p className="text-emerald-200/75 truncate mt-0.5">{activeUser.role}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleSignOut('landing')}
+              aria-label="Sign out"
+              title="Sign out"
+              className="p-2 text-emerald-100/80 hover:text-white hover:bg-white/10 rounded-full cursor-pointer shrink-0 transition-colors"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -1917,13 +2365,18 @@ export default function App() {
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-slate-900/50"
+            className="fixed inset-0 bg-[#0B2B18]/50 backdrop-blur-[2px]"
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative w-64 max-w-[80vw] bg-[#14532D] text-white flex flex-col h-full shadow-xl">
+          <aside className="relative w-64 max-w-[80vw] bg-[#0B2B18] text-white flex flex-col h-full shadow-2xl">
             <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between">
-              <span className="font-display text-base font-bold">AgriWatch AI</span>
+              <span className="flex items-center gap-2">
+                <span className="w-7 h-7 rounded-lg bg-emerald-400/15 border border-emerald-300/25 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-4 h-4 text-emerald-300" />
+                </span>
+                <span className="font-display text-base font-bold">AgriWatch AI</span>
+              </span>
               <button
                 type="button"
                 aria-label="Close navigation menu"
@@ -1945,8 +2398,8 @@ export default function App() {
                       setActivePage(item.id);
                       setMobileMenuOpen(false);
                     }}
-                    className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium cursor-pointer ${
-                      isActive ? 'bg-white/15 text-white' : 'text-emerald-100/80 hover:bg-white/10'
+                    className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-full text-sm font-medium cursor-pointer transition-colors ${
+                      isActive ? 'bg-white text-[#0B2B18] font-semibold' : 'text-emerald-100/80 hover:bg-white/10'
                     }`}
                   >
                     <span className="flex items-center gap-3">
@@ -1954,7 +2407,7 @@ export default function App() {
                       <span>{item.label}</span>
                     </span>
                     {item.id === 'alerts' && activeAlerts.length > 0 && (
-                      <span className="font-mono text-[11px] font-semibold bg-red-500 text-white px-1.5 py-0.5 rounded tabular-nums">
+                      <span className="font-mono text-[11px] font-semibold bg-red-500 text-white px-2 py-0.5 rounded-full tabular-nums">
                         {activeAlerts.length}
                       </span>
                     )}
@@ -1962,7 +2415,7 @@ export default function App() {
                 );
               })}
             </nav>
-            <div className="px-4 py-3 border-t border-white/10 flex items-center justify-between gap-2 text-xs">
+            <div className="px-4 py-3.5 border-t border-white/10 flex items-center justify-between gap-2 text-xs">
               <span className="truncate text-emerald-100">{activeUser.name}</span>
               <button
                 type="button"
@@ -1983,49 +2436,63 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
         {/* Top Status Bar */}
-        <header className="sticky top-0 z-20 bg-white border-b border-slate-200 px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-gray-100 px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               aria-label="Open navigation menu"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-1.5 -ml-1.5 text-slate-600 hover:text-slate-900 cursor-pointer"
+              className="lg:hidden p-1.5 -ml-1.5 text-gray-600 hover:text-[#0B2B18] cursor-pointer"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <h1 className="font-display text-base sm:text-lg font-semibold text-slate-900 whitespace-nowrap truncate">
+            <h1 className="font-display text-base sm:text-lg font-bold tracking-[-0.02em] text-[#0B2B18] whitespace-nowrap truncate">
               {pageTitle}
             </h1>
+            <span
+              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                storageMode === 'supabase'
+                  ? 'border-emerald-200 bg-[#EDF7F0] text-[#14532D]'
+                  : 'border-amber-200 bg-amber-50 text-amber-800'
+              }`}
+              title={
+                storageMode === 'supabase'
+                  ? 'Synced with Supabase Postgres & private coop-snapshots Storage'
+                  : 'Data is persisted locally in this browser. Configure Supabase env vars to enable cloud sync.'
+              }
+            >
+              <span>{storageModeLabel(storageMode)}</span>
+            </span>
             {monitoringActive && streamSource && (
-              <span className="hidden md:inline-flex items-center gap-1.5 text-xs font-medium text-green-700 whitespace-nowrap">
-                <span aria-hidden="true" className="text-slate-300">
+              <span className="hidden md:inline-flex items-center gap-1.5 text-xs font-medium text-[#15803D] whitespace-nowrap">
+                <span aria-hidden="true" className="text-gray-300">
                   ·
                 </span>
-                <span className="w-2 h-2 rounded-full bg-green-600" />
-                <span>CAM-01 Live ({secondsToNextCapture}s)</span>
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                <span className="font-mono">CAM-01 Live ({secondsToNextCapture}s)</span>
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {activeFarm && (
               <>
                 <button
                   type="button"
                   onClick={() => setActivePage('settings')}
                   title="Edit flock age and thermal curve in Settings"
-                  className="hidden md:inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-mono font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer tabular-nums"
+                  className="hidden md:inline-flex items-center gap-1 rounded-full border border-gray-200 bg-[#F8FAF9] px-3 py-1 text-xs font-mono font-medium text-[#0B2B18] hover:bg-gray-100 whitespace-nowrap cursor-pointer tabular-nums transition-colors"
                 >
                   <span>Day {activeFarm.flockAgeDays}</span>
                 </button>
                 {latestThi !== null && latestThiCategory && (
                   <span
-                    className={`hidden xl:inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-mono font-semibold whitespace-nowrap tabular-nums ${
+                    className={`hidden xl:inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[11px] font-mono font-semibold whitespace-nowrap tabular-nums ${
                       latestThi >= 84
                         ? 'border-red-200 bg-red-50 text-red-700'
                         : latestThi >= 78
                         ? 'border-amber-200 bg-amber-50 text-amber-800'
-                        : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                        : 'border-emerald-200 bg-[#EDF7F0] text-[#14532D]'
                     }`}
                     title={`Temperature-Humidity Index: ${latestThiCategory}`}
                   >
@@ -2048,10 +2515,10 @@ export default function App() {
                   }}
                   title="Toggle house lights state (suppresses false low-activity alerts when lights are off)"
                   aria-label="Toggle house lighting state"
-                  className={`hidden sm:inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                  className={`hidden sm:inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
                     (activeFarm.lightState ?? 'lights_on') === 'lights_off'
                       ? 'border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
                   }`}
                 >
                   {(activeFarm.lightState ?? 'lights_on') === 'lights_off' ? (
@@ -2076,7 +2543,7 @@ export default function App() {
               id="active-farm-select"
               value={activeFarm?.id ?? ''}
               onChange={(e) => handleSwitchFarm(e.target.value)}
-              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs sm:text-sm font-medium text-slate-800 max-w-[116px] sm:max-w-[180px] truncate cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
+              className="rounded-full border border-gray-200 bg-[#F8FAF9] px-3 py-1.5 text-xs sm:text-sm font-medium text-[#0B2B18] max-w-[116px] sm:max-w-[180px] truncate cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#15803D]/25"
             >
               {userFarms.map((f) => (
                 <option key={f.id} value={f.id}>
@@ -2089,10 +2556,10 @@ export default function App() {
               type="button"
               onClick={() => setActivePage('alerts')}
               aria-label={`View ${activeAlerts.length} active alerts`}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold tabular-nums whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-mono font-semibold tabular-nums whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                 activeAlerts.length > 0
                   ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
-                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                  : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
               }`}
             >
               <Bell className="w-3.5 h-3.5" />
@@ -2101,14 +2568,33 @@ export default function App() {
 
             <button
               type="button"
-              onClick={handleSignOut}
-              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap shrink-0"
+              onClick={() => handleSignOut('landing')}
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 hover:bg-gray-50 hover:text-[#0B2B18] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span>Sign Out</span>
             </button>
           </div>
         </header>
+
+        {storageMode === 'local_demo' && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="bg-amber-50/90 border-b border-amber-200/80 px-4 sm:px-6 py-1.5 flex items-center justify-between gap-3 text-xs text-amber-950"
+          >
+            <span className="min-w-0 truncate sm:whitespace-normal font-medium">
+              Viewing locally — Sign up or sign in to save across devices.
+            </span>
+            <button
+              type="button"
+              onClick={() => handleSignOut('auth')}
+              className="shrink-0 rounded-full border border-amber-300 bg-white px-3 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 transition-colors cursor-pointer"
+            >
+              Sign In
+            </button>
+          </div>
+        )}
 
         {isOffline && (
           <div
@@ -2270,6 +2756,31 @@ export default function App() {
               onAcknowledgeAlert={handleAcknowledgeAlert}
               onResolveAlert={handleResolveAlert}
               onExplainAlertWithAI={handleExplainAlertWithAI}
+              onSendAlertWhatsApp={async (alert) => {
+                if (!activeFarm) return null;
+                const phone = activeFarm.whatsappNumber?.trim() ?? '';
+                if (!phone) {
+                  throw new Error(
+                    'Add a Recipient WhatsApp Number (E.164) in Farms & Settings first.'
+                  );
+                }
+                const res = await sendWhatsAppNotification({
+                  house_id: activeFarm.id,
+                  to_phone: phone,
+                  house_name: activeFarm.name,
+                  severity:
+                    alert.severity === 'critical'
+                      ? 'Critical'
+                      : alert.severity === 'warning'
+                      ? 'Warning'
+                      : 'Info',
+                  alert_type: alert.title,
+                  summary: `${alert.triggerValue}${alert.sensorsRead ? ` · ${alert.sensorsRead}` : ''}`,
+                  recommendation: alert.combinedRecommendation ?? alert.message,
+                  mode: 'text',
+                });
+                return res;
+              }}
               onInspectSourceReading={handleInspectSourceReading}
               onInspectSourceAnalysis={handleInspectSourceAnalysis}
             />
@@ -2308,6 +2819,7 @@ export default function App() {
               readings={farmReadings}
               analyses={farmAnalyses}
               alerts={farmAlerts}
+              whatsappConfigured={whatsappConfigured}
               onSwitchUser={(userId) => setDb((prev) => ({ ...prev, activeUserId: userId }))}
               onSignOut={handleSignOut}
               onLogin={handleLogin}
@@ -2326,7 +2838,7 @@ export default function App() {
       {/* Mobile Bottom Nav */}
       <nav
         aria-label="Mobile bottom navigation"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 grid grid-cols-6 h-14"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-gray-100 grid grid-cols-6 h-15"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -2336,14 +2848,14 @@ export default function App() {
               key={item.id}
               type="button"
               onClick={() => setActivePage(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer relative ${
-                isActive ? 'text-[#14532D]' : 'text-slate-500'
+              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer relative transition-colors ${
+                isActive ? 'text-[#14532D] font-semibold' : 'text-gray-500'
               }`}
             >
               <Icon className="w-4 h-4" />
               <span className="truncate max-w-full px-0.5">{item.shortLabel}</span>
               {item.id === 'alerts' && activeAlerts.length > 0 && (
-                <span className="absolute top-1 right-2 w-2 h-2 rounded-full bg-red-600" />
+                <span className="absolute top-1.5 right-2 w-2 h-2 rounded-full bg-red-600" />
               )}
             </button>
           );

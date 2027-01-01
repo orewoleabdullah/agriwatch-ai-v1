@@ -36,6 +36,7 @@ import { resolveEffectiveThresholds, sensorHealthLabel } from '../lib/domainPhys
 import { TelemetryChart } from './TelemetryChart';
 import { LiveCameraViewport } from './LiveCameraViewport';
 import { CorrelationCard } from './CorrelationCard';
+import { InteractiveEmeraldSurface } from './InteractiveEmeraldSurface';
 
 interface DashboardViewProps {
   farm: Farm;
@@ -210,8 +211,83 @@ export function DashboardView({
     .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
     .slice(0, 8);
 
+  const sourcePillLabel = latestReading
+    ? readingSourceLabel(latestReading.source).toUpperCase()
+    : 'AWAITING READING';
+
+  const heroStatusCopy = latestIsFault
+    ? 'Sensor offline'
+    : latestReading?.thiCategory
+    ? latestReading.thiCategory
+    : 'Standby';
+
   return (
     <div className="space-y-6">
+      {/* OVERVIEW HERO BANNER: Subtle Mouse-Reactive Halftone Emerald Summary */}
+      <InteractiveEmeraldSurface
+        variant="card"
+        subtle
+        className="rounded-3xl text-white shadow-[0_12px_36px_-18px_rgba(11,43,24,0.45)]"
+      >
+        <div className="px-5 py-5 sm:px-8 sm:py-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-white/15 backdrop-blur-sm border border-white/20 px-2.5 py-0.5 text-[11px] font-mono font-semibold uppercase tracking-wide text-emerald-50 whitespace-nowrap">
+                {sourcePillLabel}
+              </span>
+              <span className="font-mono text-xs text-emerald-100/90 tabular-nums">
+                Day {farm.flockAgeDays} · {farm.flockType}
+              </span>
+            </div>
+            <h2 className="font-display text-xl sm:text-2xl lg:text-[26px] font-bold tracking-[-0.025em] leading-[1.18] text-white">
+              {farm.name}
+            </h2>
+            <p className="font-serif-editorial italic text-xl sm:text-2xl leading-none text-emerald-100">
+              {heroStatusCopy}
+            </p>
+            <p className="text-xs sm:text-sm text-emerald-50/85 tabular-nums pt-0.5">
+              Comfort band {minTemp}–{effectiveThresholds.maxTempWarningC}°C · Critical &gt;{effectiveThresholds.criticalTempC}°C · Max humidity {effectiveThresholds.maxHumidityWarningPct}% RH
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 sm:gap-6 shrink-0 w-full lg:w-auto">
+            <div className="w-full sm:w-auto flex items-center justify-between sm:justify-start gap-4 bg-[#0B2B18]/45 backdrop-blur-sm border border-white/15 rounded-2xl px-4 py-3 sm:px-5">
+              <div>
+                <p className="text-[10px] font-medium uppercase tracking-wider text-emerald-200/90">
+                  Live THI
+                </p>
+                <p className="font-mono text-3xl sm:text-4xl font-bold tracking-tight text-white tabular-nums leading-none mt-1">
+                  {latestReading
+                    ? latestIsFault
+                      ? 'ERR'
+                      : latestReading.thi != null && Number.isFinite(latestReading.thi)
+                      ? latestReading.thi.toFixed(1)
+                      : '—'
+                    : '—'}
+                </p>
+              </div>
+              <div className="h-9 w-px bg-white/15" aria-hidden="true" />
+              <div className="space-y-0.5 font-mono text-xs sm:text-sm text-emerald-50 tabular-nums text-right sm:text-left">
+                <p>
+                  {latestReading
+                    ? latestIsFault
+                      ? 'Sensor Fault'
+                      : `${latestReading.temperature!.toFixed(1)}°C`
+                    : '— °C'}
+                </p>
+                <p className="text-emerald-200/90">
+                  {latestReading
+                    ? latestIsFault
+                      ? 'Offline'
+                      : `${latestReading.humidity!.toFixed(0)}% RH`
+                    : '— % RH'}
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </InteractiveEmeraldSurface>
+
       {/* PRIMARY HERO: Live Coop Camera Feed + Sensor-Fusion Insight */}
       <section aria-label="Live monitoring station" className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
         <div className="xl:col-span-7">
@@ -254,12 +330,12 @@ export function DashboardView({
             onOpenMonitoring={() => onNavigate('monitoring')}
           />
 
-          <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="rounded-2xl border border-gray-200 bg-white p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
             <div className="min-w-0">
-              <p className="text-xs font-semibold text-slate-900">
+              <p className="text-xs font-semibold text-[#0B2B18]">
                 Live Demo Tip: Test Sensor Fusion
               </p>
-              <p className="text-[11px] text-slate-500 mt-0.5">
+              <p className="text-[11px] text-gray-500 mt-0.5">
                 Adjust house temperature live to see the same video flip between Cold Stress, Normal, and Heat Stress.
               </p>
             </div>
@@ -268,7 +344,7 @@ export function DashboardView({
                 <button
                   type="button"
                   onClick={onLoadSampleDemoData}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700/25 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-[#14532D] hover:bg-emerald-100 cursor-pointer whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-[#EDF7F0] px-3.5 py-1.5 text-xs font-semibold text-[#14532D] hover:bg-emerald-100 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   <span>Load Sample Demo Data</span>
@@ -277,9 +353,9 @@ export function DashboardView({
               <button
                 type="button"
                 onClick={() => onNavigate('environment')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0B2B18] hover:bg-gray-50 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
               >
-                <Thermometer className="w-3.5 h-3.5 text-[#14532D]" />
+                <Thermometer className="w-3.5 h-3.5 text-[#15803D]" />
                 <span>Adjust Sensors</span>
               </button>
             </div>
@@ -288,11 +364,11 @@ export function DashboardView({
       </section>
 
       {/* KPI Summary Row */}
-      <section aria-label="Key farm metrics" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
-        <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-1.5">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+      <section aria-label="Key farm metrics" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="rounded-2xl border border-gray-200 bg-white p-5 space-y-1.5 shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
+          <div className="flex items-center justify-between text-xs font-medium text-gray-500">
             <span>Boxed Detections</span>
-            <Users className="w-4 h-4 text-slate-400" />
+            <Users className="w-4 h-4 text-gray-400" />
           </div>
           <div className="flex flex-wrap items-baseline gap-1.5">
             <p className="font-mono text-2xl font-semibold text-slate-900 tabular-nums">
@@ -305,7 +381,7 @@ export function DashboardView({
             )}
           </div>
           {latestAnalysis ? (
-            <div className="space-y-1.5 text-xs">
+            <div className="space-y-1 text-xs">
               {Math.round(
                 latestAnalysis.average_chicken_count ?? latestAnalysis.total_detected_chickens
               ) >= 15 &&
@@ -333,10 +409,27 @@ export function DashboardView({
                 </span>{' '}
                 <span className="text-slate-400">(boxes only)</span>
               </p>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-slate-500">Reliability:</span>
+              <p className="text-[11px] text-slate-400">
+                {typeof latestAnalysis.manualVerifiedCount === 'number'
+                  ? `Verified: ${latestAnalysis.manualVerifiedCount} · ${formatRelativeTime(latestAnalysis.timestamp)}`
+                  : formatRelativeTime(latestAnalysis.timestamp)}
+              </p>
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500">Awaiting media</p>
+          )}
+        </div>
+
+        <div className="rounded-2xl border border-gray-200 bg-white p-5 space-y-1.5 shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
+          <div className="flex items-center justify-between text-xs font-medium text-gray-500">
+            <span>Count Reliability</span>
+            <CheckCircle2 className="w-4 h-4 text-gray-400" />
+          </div>
+          {latestAnalysis ? (
+            <>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <span
-                  className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap ${
+                  className={`inline-flex items-center rounded border px-2 py-0.5 text-xs font-semibold whitespace-nowrap ${
                     latestAnalysis.count_reliability === 'high'
                       ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                       : latestAnalysis.count_reliability === 'medium'
@@ -359,27 +452,29 @@ export function DashboardView({
                       latestAnalysis.average_chicken_count ??
                         latestAnalysis.total_detected_chickens
                     )
-                  )) && (
+                  )) ? (
                   <p className="text-[11px] font-medium text-amber-800 leading-snug tabular-nums">
                     Est. flock range: {latestAnalysis.estimated_total_range} (
                     {occlusionLevelLabel(latestAnalysis.occlusion_level).toLowerCase()})
                   </p>
+                ) : (
+                  <p className="text-[11px] text-slate-500">
+                    {occlusionLevelLabel(latestAnalysis.occlusion_level)}
+                  </p>
                 )}
-              <p className="text-[11px] text-slate-400">
-                {typeof latestAnalysis.manualVerifiedCount === 'number'
-                  ? `Verified: ${latestAnalysis.manualVerifiedCount} · ${formatRelativeTime(latestAnalysis.timestamp)}`
-                  : formatRelativeTime(latestAnalysis.timestamp)}
-              </p>
-            </div>
+            </>
           ) : (
-            <p className="text-xs text-slate-500">No valid scan yet</p>
+            <>
+              <p className="font-mono text-2xl font-semibold text-slate-900 tabular-nums">—</p>
+              <p className="text-xs text-slate-500">Awaiting media</p>
+            </>
           )}
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+        <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
+          <div className="flex items-center justify-between text-xs font-medium text-gray-500">
             <span>Behavior Signal</span>
-            <Activity className="w-4 h-4 text-slate-400" />
+            <Activity className="w-4 h-4 text-gray-400" />
           </div>
           <p className="mt-2 text-lg font-semibold font-display text-slate-900 leading-tight min-h-[32px] flex items-center">
             {primarySignal ?? '—'}
@@ -387,12 +482,12 @@ export function DashboardView({
           <p className="mt-1 text-xs text-slate-500">
             {latestAnalysis
               ? `Activity: ${activityLabel(latestAnalysis.activity_level)}`
-              : 'Awaiting CAM-01 scan'}
+              : 'Awaiting media'}
           </p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+        <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
+          <div className="flex items-center justify-between text-xs font-medium text-gray-500">
             <span>Live Temperature</span>
             <Thermometer
               className={`w-4 h-4 ${
@@ -444,8 +539,8 @@ export function DashboardView({
           </p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+        <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
+          <div className="flex items-center justify-between text-xs font-medium text-gray-500">
             <span>Humidity &amp; THI</span>
             <Droplets
               className={`w-4 h-4 ${
@@ -489,8 +584,8 @@ export function DashboardView({
           </p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+        <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
+          <div className="flex items-center justify-between text-xs font-medium text-gray-500">
             <span>Active Alerts</span>
             {activeAlerts.length > 0 ? (
               <AlertTriangle className="w-4 h-4 text-red-600" />
@@ -522,20 +617,20 @@ export function DashboardView({
       </section>
 
       {/* Environmental Telemetry Trend */}
-      <section className="rounded-xl border border-slate-200 bg-white p-5">
+      <section className="rounded-2xl border border-gray-200 bg-white p-5 sm:p-6 shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
         <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">
+            <h2 className="font-display text-base font-bold text-[#0B2B18]">
               Synchronized Environmental Stream
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+            <p className="text-xs text-gray-500 mt-0.5 tabular-nums">
               Comfort band {minTemp}–{effectiveThresholds.maxTempWarningC}°C · Crit &gt;{effectiveThresholds.criticalTempC}°C · Humidity &gt;{effectiveThresholds.maxHumidityWarningPct}% RH · Day {farm.flockAgeDays}
             </p>
           </div>
           <button
             type="button"
             onClick={() => onNavigate('environment')}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#14532D] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#15803D] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
           >
             <span>Sensor Replay & Live Sliders</span>
             <ArrowRight className="w-3.5 h-3.5" />
@@ -546,23 +641,26 @@ export function DashboardView({
 
       {/* Active Correlated Alerts & Timeline Activity */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <section className="rounded-2xl border border-gray-200 bg-white p-5 sm:p-6 shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
           <div className="flex items-center justify-between mb-4">
-            <h2 className="text-base font-semibold text-slate-900">Active Alerts</h2>
+            <h2 className="font-display text-base font-bold text-[#0B2B18]">Active Alerts</h2>
             <button
               type="button"
               onClick={() => onNavigate('alerts')}
-              className="text-xs font-medium text-[#14532D] hover:underline cursor-pointer"
+              className="text-xs font-semibold text-[#15803D] hover:underline cursor-pointer"
             >
               Manage all
             </button>
           </div>
 
           {activeAlerts.length === 0 ? (
-            <div className="rounded-lg bg-slate-50 border border-slate-200/70 px-4 py-8 text-center">
-              <CheckCircle2 className="w-6 h-6 text-green-600 mx-auto" />
-              <p className="text-sm font-medium text-slate-800 mt-2">No active alerts</p>
-              <p className="text-xs text-slate-500 mt-1">
+            <div className="rounded-2xl bg-[#F3F7F4] border border-emerald-100 px-4 py-9 text-center">
+              <CheckCircle2 className="w-6 h-6 text-[#15803D] mx-auto" />
+              <p className="text-sm font-semibold text-[#0B2B18] mt-2">
+                No active alerts{' '}
+                <em className="font-serif-editorial italic font-normal text-[#15803D]">right now.</em>
+              </p>
+              <p className="text-xs text-gray-500 mt-1 max-w-sm mx-auto">
                 Correlated alerts trigger automatically whenever CAM-01 observations and sensor readings indicate stress or hygiene risk.
               </p>
             </div>
@@ -570,8 +668,8 @@ export function DashboardView({
             <div className="divide-y divide-slate-100">
               {activeAlerts.slice(0, 4).map((alert) => (
                 <div key={alert.id} className="py-3.5 first:pt-0 last:pb-0 space-y-1.5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
+                  <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1.5 sm:gap-3">
+                    <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span
                           className={`font-semibold ${
@@ -606,13 +704,13 @@ export function DashboardView({
                         </span>
                       </div>
                       <h3 className="text-sm font-semibold text-slate-900 mt-0.5">{alert.title}</h3>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 font-mono tabular-nums">
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 font-mono tabular-nums break-all sm:break-normal">
                         {alert.sourceReadingId && <span>reading_id: {alert.sourceReadingId}</span>}
                         {alert.sourceAnalysisId && <span>analysis_id: {alert.sourceAnalysisId}</span>}
                         <span>{formatDateTime(alert.createdAt)}</span>
                       </div>
                     </div>
-                    <span className="font-mono text-xs font-medium text-slate-700 whitespace-nowrap tabular-nums">
+                    <span className="font-mono text-xs font-medium text-slate-700 sm:whitespace-nowrap tabular-nums shrink-0">
                       {alert.triggerValue}
                     </span>
                   </div>
@@ -631,17 +729,17 @@ export function DashboardView({
           )}
         </section>
 
-        <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <section className="rounded-2xl border border-gray-200 bg-white p-5 sm:p-6 shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
           <div className="flex items-center justify-between mb-4">
-            <h2 className="text-base font-semibold text-slate-900">Recent Monitoring Timeline</h2>
-            <span className="text-xs text-slate-500 tabular-nums">{activityFeed.length} events</span>
+            <h2 className="font-display text-base font-bold text-[#0B2B18]">Recent Monitoring Timeline</h2>
+            <span className="font-mono text-xs text-gray-500 tabular-nums">{activityFeed.length} events</span>
           </div>
 
           {activityFeed.length === 0 ? (
-            <div className="rounded-lg bg-slate-50 border border-slate-200/70 px-4 py-8 text-center">
-              <Activity className="w-6 h-6 text-slate-400 mx-auto" />
-              <p className="text-sm font-medium text-slate-800 mt-2">No timeline events yet</p>
-              <p className="text-xs text-slate-500 mt-1">
+            <div className="rounded-2xl bg-[#F3F7F4] border border-emerald-100 px-4 py-9 text-center">
+              <Activity className="w-6 h-6 text-[#15803D] mx-auto" />
+              <p className="text-sm font-semibold text-[#0B2B18] mt-2">No timeline events yet</p>
+              <p className="text-xs text-gray-500 mt-1 max-w-sm mx-auto">
                 Live camera snapshots, sensor updates, and correlated alerts will stream here chronologically.
               </p>
             </div>

@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
   ApiError,
   extractUpstreamError,
@@ -20,6 +21,23 @@ import {
   extractKbCitations,
   VERSIONED_POULTRY_KB_TEXT,
 } from './src/lib/advisorSafety.ts';
+import {
+  extractBearerToken,
+  validateIngestPayload,
+  validateTelemetryPayload,
+} from './src/lib/authBearer.ts';
+import {
+  calculateTHI,
+  classifyThiCategory,
+  detectSensorFault,
+} from './src/lib/domainPhysics.ts';
+import {
+  buildDryRunWhatsAppResponse,
+  formatWhatsAppAlertMessage,
+  normalizeWhatsAppPhone,
+  resolveWhatsAppConfig,
+  WhatsAppCooldownTracker,
+} from './src/lib/whatsapp.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,6 +46,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 const modelCooldownUntil = new Map<string, number>();
 const visionCache = new VisionLruCache<Record<string, unknown>>(30);
+const whatsappCooldown = new WhatsAppCooldownTracker();
 
 const CHAT_FAST_MODEL_CHAIN = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
 const SERVER_CHAT_TIMEOUT_MS = 18000;
@@ -220,6 +239,93 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+function getSupabaseAdminClient(): SupabaseClient | null {
+  const url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const secretKey = String(process.env.SUPABASE_SECRET_KEY || '').trim();
+  if (!url || !secretKey) return null;
+  if (/YOUR_|PLACEHOLDER/i.test(url) || /YOUR_|PLACEHOLDER/i.test(secretKey)) return null;
+  // Never allow a publishable key to masquerade as the server secret key
+  if (/^sb_publishable_/i.test(secretKey)) {
+    console.error('[AgriWatch API] SUPABASE_SECRET_KEY must be an sb_secret_... key, not a publishable key.');
+    return null;
+  }
+  return createClient(url, secretKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  });
+}
+
+function getSupabaseAuthVerifierClient(): SupabaseClient | null {
+  const admin = getSupabaseAdminClient();
+  if (admin) return admin;
+  const url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const pubKey = String(process.env.VITE_SUPABASE_PUBLISHABLE_KEY || '').trim();
+  if (!url || !pubKey || /YOUR_|PLACEHOLDER/i.test(url) || /YOUR_|PLACEHOLDER/i.test(pubKey)) {
+    return null;
+  }
+  return createClient(url, pubKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  });
+}
+
+async function verifyBearerTokenIfPresent(
+  req: express.Request,
+  res: express.Response,
+  required: boolean
+): Promise<{ ok: true; userId: string | null } | { ok: false }> {
+  const rawHeader = req.headers.authorization;
+  const hasAuthHeader = typeof rawHeader === 'string' && rawHeader.trim().length > 0;
+  const token = extractBearerToken(rawHeader);
+
+  if (!hasAuthHeader && !required) {
+    return { ok: true, userId: null };
+  }
+
+  if (!token) {
+    res.status(401).json({
+      status: 401,
+      code: 'AUTH_REQUIRED',
+      error: 'A valid Authorization: Bearer <token> header is required.',
+    });
+    return { ok: false };
+  }
+
+  const verifier = getSupabaseAuthVerifierClient();
+  if (!verifier) {
+    res.status(503).json({
+      status: 503,
+      code: 'SUPABASE_NOT_CONFIGURED',
+      error: 'Server authentication verifier is not configured.',
+    });
+    return { ok: false };
+  }
+
+  try {
+    const { data, error } = await verifier.auth.getUser(token);
+    if (error || !data.user?.id) {
+      res.status(401).json({
+        status: 401,
+        code: 'INVALID_TOKEN',
+        error: 'Session token is invalid or expired. Please sign in again.',
+      });
+      return { ok: false };
+    }
+    return { ok: true, userId: data.user.id };
+  } catch {
+    res.status(401).json({
+      status: 401,
+      code: 'INVALID_TOKEN',
+      error: 'Unable to verify authentication token.',
+    });
+    return { ok: false };
+  }
+}
+
 const POULTRY_KNOWLEDGE_BASE = VERSIONED_POULTRY_KB_TEXT;
 
 async function startServer() {
@@ -228,7 +334,14 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     const hasKey = Boolean(getGeminiClient());
-    res.json({ status: 'ok', geminiConfigured: hasKey });
+    const hasSupabase = Boolean(getSupabaseAdminClient());
+    const whatsappConfigured = Boolean(resolveWhatsAppConfig(process.env));
+    res.json({
+      status: 'ok',
+      geminiConfigured: hasKey,
+      supabaseConfigured: hasSupabase,
+      whatsappConfigured,
+    });
   });
 
   app.get('/api/health/ai', async (_req, res) => {
@@ -301,32 +414,32 @@ async function startServer() {
 Analyze the provided poultry house frame objectively using a systematic full-frame sweep.
 
 Tasks:
-1. Systematic 3-Zone Mental Tally (LEFT / CENTER / RIGHT Thirds):
+1. 2-Pass Depth & Zone Sweep (LEFT / CENTER / RIGHT Thirds):
    - Mentally divide the image into 3 vertical thirds: "left" (x: 0-333), "center" (x: 334-666), and "right" (x: 667-1000).
-   - Count chickens CONSERVATIVELY in each third BEFORE estimating the total range: tally ONE count per distinct head/comb or clearly separate full body.
-   - NEVER double-count overlapping body, wing, or tail segments that could belong to an adjacent already-counted head.
-   - NEVER count cropped partial feather/tail/back fragments along the very top, bottom, or side edges (including edges bordering letterbox bars) unless a head/comb or the majority of the bird's body is clearly visible.
-   - When unsure whether an occluded patch is a separate bird or part of a neighbor, do NOT count it — prefer a conservative, realistic count over inflating.
-   - Do NOT count background blur, shadows, feeders/drinkers, or non-poultry animals (like dogs, cats, or humans).
-   - Output those three conservative subtotals in "zone_counts": { "left": N, "center": N, "right": N } representing the FULL visible flock (NOT only the capped bounding boxes).
+   - Perform BOTH depth passes BEFORE outputting "zone_counts" and "estimated_total_range":
+     a) Pass 1 — Background / Distant sweep: Explicitly scan the TOP third and far edges of the frame for smaller, distant chickens (even small head, comb, or body silhouettes near the horizon, fence, or coop wall). Do NOT skip birds just because they are small or far away.
+     b) Pass 2 — Foreground & Occluded sweep: Count chickens standing behind other birds whenever a head, red comb, beak, neck, or distinct body/tail profile is visible. Anchor crowded groups on DISTINCT heads/combs first, then add distinct headless bodies whose heads are turned away.
+   - NEVER double-count the same bird (never count an overlapping wing, feather patch, or tail segment that belongs to an already-counted head/comb).
+   - Do NOT count shadows, feeders/drinkers, empty litter, tiny unidentifiable edge slivers bordering letterbox bars, or non-poultry animals (like dogs, cats, or humans).
+   - Combine BOTH passes for each vertical third and output those three subtotals in "zone_counts": { "left": N, "center": N, "right": N } representing EVERY visible, distant, and partially occluded chicken (NOT only the capped bounding boxes).
    - Add those three subtotals together (left + center + right) to compute a realistic, TIGHT "estimated_total_range" centered on that sum (at most a +/-4 to +/-5 bird spread, NEVER a wildly inflated guess).
-2. Crowding & Occlusion Handling (Cap at 15 Bounding Boxes): Draw a 2D bounding box in [ymin, xmin, ymax, xmax] format (normalized 0-1000, top-left origin) for AT MOST the 15 clearest, most distinct isolated chickens in the frame (spread across left/center/right when possible). Never count the same bird twice. Do NOT output more than 15 detection entries so the JSON stays compact and never truncates.
-3. Dense Flocks (>15 Birds Visible): When more than 15 chickens are visible, keep "detections" capped at 15 clearest birds, populate "zone_counts" with the conservative full-flock subtotal per third, derive a tight "estimated_total_range" from their sum (spread <= +/-5 birds), set "flock_density" to "very_dense" (or "high" if moderately crowded), set "count_reliability" to "low", and state in "count_uncertainty_note" that bounding boxes are capped at the 15 clearest birds.
+2. Crowding, Distance & Occlusion Handling (15-Box JSON Cap for Rendering Only): Draw a 2D bounding box in [ymin, xmin, ymax, xmax] format (normalized 0-1000, top-left origin) for AT MOST 15 representative chicken bounding boxes — intentionally mixing foreground, background/distant, AND partially occluded examples across the left, center, and right zones (anchor each box on the visible head/comb/body profile of that bird). Never box the same bird twice. Do NOT output more than 15 detection entries so the JSON stays compact and never truncates.
+3. Dense, Distant, or Heavily Occluded Flocks (>15 Birds Visible): When more than 15 chickens are visible, keep "detections" capped at 15 representative boxes (mixing foreground, background, AND partially occluded birds across all 3 zones) for rendering only, while computing "zone_counts" and a tight "estimated_total_range" (spread <= +/-5 birds) across BOTH depth passes in the Left, Center, and Right thirds. Set "flock_density" to "very_dense" (or "high" if moderately crowded). Whenever overlapping hides significant portions of birds, set "occlusion_level" to "heavy" and "count_reliability" to "low". If distant birds are very small or blurred, reflect that honestly in "count_reliability" ("medium" or "low") and note it in "count_uncertainty_note" (along with noting that fully hidden birds cannot be counted from a single 2D angle, and the 15-box cap when triggered).
 4. Exclude Non-Poultry Animals & Adversarial Frames: Explicitly ignore dogs, cats, humans, rodents, or other livestock — never label them as chickens and never include them in chicken_count, zone_counts, estimated_total_range, or detections. Set "non_poultry_detected" to true if another non-poultry animal/person is present in the frame and excluded. If NO chickens/poultry appear anywhere in the frame (e.g., empty room, dogs only, humans only, or unrelated object), set "no_poultry_in_frame" to true, "chicken_count" to 0, "detections" to [], "zone_counts" to {"left":0,"center":0,"right":0}, "distribution" to {"left":0,"center":0,"right":0}, "estimated_total_range" to "0", and "observable_indicators" to ["No poultry detected in frame."]. Otherwise set "no_poultry_in_frame" to false.
-5. Horizontal Zone Mapping: Assign each detected chicken box to a horizontal zone based on its box center X coordinate: "left" (0-333), "center" (334-666), or "right" (667-1000). Set "distribution" equal to "zone_counts" so Zone A/B/C reflects the full estimated flock distribution.
+5. Horizontal Zone Mapping: Assign each detected chicken box to a horizontal zone based on its box center X coordinate: "left" (0-333), "center" (334-666), or "right" (667-1000). Set "distribution" equal to "zone_counts" so Zone A/B/C reflects the full estimated flock distribution across both depth passes.
 6. Separate Confidence from Count Completeness:
    - "average_confidence": accuracy of ONLY the bounding boxes you actually drew (0.0 to 1.0). Do NOT treat high box confidence as proof that every bird in the flock was counted.
    - "flock_density": "low" | "moderate" | "high" | "very_dense".
-   - "occlusion_level": "minimal" | "moderate" | "heavy".
-   - "count_reliability": "high" ONLY when birds are clearly separated and <=15 birds are all boxed; "medium" when some overlap or edge cropping exists; "low" when dense crowding, heavy occlusion, background blur, or >15 visible birds trigger the 15-box cap.
-   - "estimated_total_range": an exact string like "6" when every bird is clearly isolated (<=15), OR a tight honest range derived from zone_counts sum with at most +/-5 spread (e.g., "28-34" when the sum is 31).
-   - "count_uncertainty_note": one brief factual sentence noting any crowding, overlap, blur, edge cropping, or the 15-box cap.
+   - "occlusion_level": "minimal" | "moderate" | "heavy". Set "heavy" whenever overlapping hides significant portions of birds behind other birds or equipment.
+   - "count_reliability": "high" ONLY when birds are clearly separated, sharp, and <=15 birds are all boxed; "medium" when some overlap, edge cropping, or small/blurred distant birds exist; "low" whenever overlapping hides significant portions of birds ("occlusion_level": "heavy"), dense crowding, heavy background blur, or >15 visible birds trigger the 15-box cap.
+   - "estimated_total_range": an exact string like "6" when every bird is clearly visible (<=15), OR a tight honest range combining both depth passes derived from zone_counts sum with at most +/-5 spread (e.g., "28-34" when the sum is 31).
+   - "count_uncertainty_note": one brief factual sentence noting any overlap, small/blurred distant birds, edge cropping, the 15-box cap (if triggered), and explicitly stating that fully hidden birds cannot be counted from a single 2D angle whenever occlusion is moderate or heavy.
 7. Behavior, Litter & Concise Observations: Assess dominant flock behavior pattern (huddling/tight clustering, corner crowding, heat spread/panting, reduced activity, or normal dispersed) and inspect visible litter/floor ONLY if lighting and angle allow. Keep "observable_indicators" concise (maximum 3 short factual sentences).
 
 Strict Guardrails:
-- Report ONLY what is visually observable in this exact frame — avoid overcounting or guessing unseen birds behind walls/equipment.
+- Report ONLY what is visually observable in this exact frame — include distant silhouettes in the top third/far edges and partially occluded birds with a visible head, comb, beak, neck, or distinct body/tail profile, but never hallucinate completely hidden birds behind solid bodies, walls, or equipment.
 - Do NOT diagnose any poultry disease or claim certainty about illness.
-- Never claim high count certainty on crowded, heavily occluded, or >15-bird scenes.
+- Never claim high count certainty on crowded, heavily occluded, distant/blurred, or >15-bird scenes.
 - If the floor/litter is too far, blurry, or obscured to judge droppings, set "dropping_check.visibility" to "insufficient" and "anomaly_detected" to false.`;
 
   const CCTV_VISION_SCHEMA = {
@@ -357,7 +470,7 @@ Strict Guardrails:
       },
       zone_counts: {
         type: 'object',
-        description: 'Conservative full visible flock tally counted separately in the left (0-333), center (334-666), and right (667-1000) thirds BEFORE computing estimated_total_range. Count one per distinct head/comb or clearly separate full body; exclude cropped edge fragments, overlapping body segments of neighbors, background blur, and non-poultry animals.',
+        description: 'Combined 2-pass tally (Background/Distant top third & far edges + Foreground/Occluded) counted separately in the left (0-333), center (334-666), and right (667-1000) thirds BEFORE computing estimated_total_range. Include distant silhouettes and partially occluded birds with a visible head, red comb, beak, neck, or distinct body/tail profile. Anchor crowded groups on distinct heads/combs first, then headless bodies; never double-count, and exclude non-poultry animals.',
         properties: {
           left: { type: 'integer' },
           center: { type: 'integer' },
@@ -367,11 +480,11 @@ Strict Guardrails:
       },
       estimated_total_range: {
         type: 'string',
-        description: 'Exact count string like "6" when <=15 isolated birds, OR a tight range around (zone_counts.left + zone_counts.center + zone_counts.right) with at most +/-5 spread.',
+        description: 'Exact count string like "6" when <=15 clearly visible birds, OR a tight range combining both background/distant and foreground/occluded passes around (zone_counts.left + zone_counts.center + zone_counts.right) with at most +/-5 spread.',
       },
       count_uncertainty_note: {
         type: 'string',
-        description: 'Brief factual note explaining overlap, midground density, blur, cropped edge birds, or the 15-box cap.',
+        description: 'Brief factual note explaining overlap, small/blurred distant birds, cropped edge birds, the 15-box cap, and that fully hidden birds cannot be counted from a single 2D angle when occlusion is moderate or heavy.',
       },
       non_poultry_detected: {
         type: 'boolean',
@@ -414,7 +527,7 @@ Strict Guardrails:
       detections: {
         type: 'array',
         maxItems: 15,
-        description: 'At most 15 clearest isolated chickens (plus any visible dropping anomaly). Never return more than 15 items; for crowded scenes estimate the full count in estimated_total_range.',
+        description: 'At most 15 representative chicken bounding boxes for rendering only, mixing foreground, background/distant, AND partially occluded birds across left, center, and right zones (plus any visible dropping anomaly). Never return more than 15 items; compute full combined count in zone_counts and estimated_total_range.',
         items: {
           type: 'object',
           properties: {
@@ -483,7 +596,10 @@ Strict Guardrails:
     ],
   };
 
-  app.post('/api/analyze-vision', async (req, res) => {
+  const handleAnalyzeVision: express.RequestHandler = async (req, res) => {
+    const auth = await verifyBearerTokenIfPresent(req, res, false);
+    if (!auth.ok) return;
+
     const reqStart = Date.now();
     const ai = getGeminiClient();
     if (!ai) {
@@ -733,9 +849,506 @@ Strict Guardrails:
         error: info.message,
       });
     }
+  };
+
+  app.post('/api/analyze-vision', handleAnalyzeVision);
+  app.post('/api/analyze-frame', handleAnalyzeVision);
+
+  app.get('/api/telemetry', async (req, res) => {
+    const auth = await verifyBearerTokenIfPresent(req, res, true);
+    if (!auth.ok || !auth.userId) return;
+
+    const admin = getSupabaseAdminClient();
+    if (!admin) {
+      res.status(503).json({
+        status: 503,
+        code: 'SUPABASE_NOT_CONFIGURED',
+        error: 'SUPABASE_SECRET_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const houseId = typeof req.query.houseId === 'string' ? req.query.houseId.trim() : '';
+    const limitRaw = Number(req.query.limit ?? 50);
+    const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, Math.round(limitRaw))) : 50;
+
+    if (houseId) {
+      const { data: house, error: houseErr } = await admin
+        .from('houses')
+        .select('id, user_id')
+        .eq('id', houseId)
+        .maybeSingle();
+      if (houseErr) {
+        res.status(500).json({ error: 'Failed to verify house ownership.' });
+        return;
+      }
+      if (!house || house.user_id !== auth.userId) {
+        res.status(403).json({
+          status: 403,
+          code: 'FORBIDDEN',
+          error: 'You do not have permission to access telemetry for this house.',
+        });
+        return;
+      }
+    }
+
+    let query = admin
+      .from('sensor_readings')
+      .select('id, house_id, user_id, temperature_c, humidity_pct, nh3_ppm, thi, thi_category, sensor_health, source, is_simulated, status, note, recorded_at')
+      .eq('user_id', auth.userId)
+      .order('recorded_at', { ascending: false })
+      .limit(limit);
+    if (houseId) {
+      query = query.eq('house_id', houseId);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      res.status(500).json({ error: 'Failed to fetch telemetry readings.' });
+      return;
+    }
+    res.json({ readings: data ?? [] });
+  });
+
+  app.post('/api/telemetry', async (req, res) => {
+    const auth = await verifyBearerTokenIfPresent(req, res, true);
+    if (!auth.ok || !auth.userId) return;
+
+    const admin = getSupabaseAdminClient();
+    if (!admin) {
+      res.status(503).json({
+        status: 503,
+        code: 'SUPABASE_NOT_CONFIGURED',
+        error: 'SUPABASE_SECRET_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const parsed = validateTelemetryPayload(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ status: 400, code: 'INVALID_TELEMETRY', error: parsed.error });
+      return;
+    }
+
+    const { houseId, temperatureC, humidityPct, nh3Ppm, source, note, recordedAt } = parsed.data;
+    const { data: house, error: houseErr } = await admin
+      .from('houses')
+      .select('id, user_id, flock_age_days')
+      .eq('id', houseId)
+      .maybeSingle();
+
+    if (houseErr) {
+      res.status(500).json({ error: 'Failed to verify house ownership.' });
+      return;
+    }
+    if (!house || house.user_id !== auth.userId) {
+      res.status(403).json({
+        status: 403,
+        code: 'FORBIDDEN',
+        error: 'You do not have permission to write telemetry to this house.',
+      });
+      return;
+    }
+
+    const thi =
+      temperatureC !== null && humidityPct !== null
+        ? Math.round((0.8 * temperatureC + (humidityPct / 100) * (temperatureC - 14.4) + 46.4) * 10) / 10
+        : null;
+    const thiCategory =
+      thi === null
+        ? null
+        : thi >= 84
+        ? 'Severe Heat Stress'
+        : thi >= 78
+        ? 'Moderate Heat Stress'
+        : thi >= 72
+        ? 'Mild Heat Stress'
+        : thi < 60
+        ? 'Cold Stress Risk'
+        : 'Comfortable';
+    const status =
+      temperatureC === null || humidityPct === null
+        ? 'fault'
+        : thi !== null && thi >= 84
+        ? 'critical'
+        : thi !== null && thi >= 78
+        ? 'warning'
+        : 'normal';
+
+    const { data: inserted, error: insertErr } = await admin
+      .from('sensor_readings')
+      .insert({
+        house_id: houseId,
+        user_id: auth.userId,
+        temperature_c: temperatureC,
+        humidity_pct: humidityPct,
+        nh3_ppm: nh3Ppm,
+        thi,
+        thi_category: thiCategory,
+        sensor_health: temperatureC === null || humidityPct === null ? 'offline' : 'ok',
+        flock_age_days: typeof house.flock_age_days === 'number' ? house.flock_age_days : null,
+        source,
+        status,
+        note,
+        recorded_at: recordedAt,
+      })
+      .select('id, house_id, user_id, temperature_c, humidity_pct, nh3_ppm, thi, thi_category, status, is_simulated, recorded_at')
+      .single();
+
+    if (insertErr) {
+      console.error('[AgriWatch API] POST /api/telemetry insert error:', insertErr.message);
+      res.status(500).json({ error: 'Failed to store telemetry reading.' });
+      return;
+    }
+    res.status(201).json({ reading: inserted });
+  });
+
+  /**
+   * Canonical hardware & manual ingestion route (ready for ESP32 + DHT22 + optional NH3).
+   * Auth: valid `Authorization: Bearer <token>` JWT OR `x-device-api-key` matching server env `HARDWARE_INGEST_KEY`.
+   */
+  /**
+   * Server-side Meta WhatsApp Cloud API alert dispatcher.
+   * Keeps WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, and WHATSAPP_API_VERSION strictly server-side.
+   * When credentials are missing, returns an honest DRY-RUN preview (never claims real delivery).
+   */
+  app.post('/api/notifications/whatsapp', async (req, res) => {
+    const waConfig = resolveWhatsAppConfig(process.env);
+    // Always verify any supplied Bearer JWT. Require JWT when live WhatsApp credentials are configured
+    // so anonymous callers cannot trigger real outbound messages.
+    const auth = await verifyBearerTokenIfPresent(req, res, Boolean(waConfig));
+    if (!auth.ok) return;
+
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const phoneCheck = normalizeWhatsAppPhone(
+      typeof body.to_phone === 'string' ? body.to_phone : ''
+    );
+    if (!phoneCheck.ok) {
+      res.status(400).json({
+        delivered: false,
+        dry_run: false,
+        code: 'INVALID_PHONE',
+        error: phoneCheck.error,
+      });
+      return;
+    }
+
+    const houseId = typeof body.house_id === 'string' && body.house_id.trim() ? body.house_id.trim() : 'default';
+    const houseName =
+      typeof body.house_name === 'string' && body.house_name.trim()
+        ? body.house_name.trim().slice(0, 120)
+        : 'Poultry House';
+    const severity =
+      typeof body.severity === 'string' && body.severity.trim()
+        ? body.severity.trim().slice(0, 24)
+        : 'Warning';
+    const alertType =
+      typeof body.alert_type === 'string' && body.alert_type.trim()
+        ? body.alert_type.trim().slice(0, 120)
+        : 'Threshold Alert';
+    const summary =
+      typeof body.summary === 'string' && body.summary.trim()
+        ? body.summary.trim().slice(0, 320)
+        : 'Threshold condition detected.';
+    const recommendation =
+      typeof body.recommendation === 'string' && body.recommendation.trim()
+        ? body.recommendation.trim().slice(0, 320)
+        : 'Inspect the house immediately and check ventilation and water lines.';
+    const isTest = body.is_test === true;
+    const requestedMode = body.mode === 'template' ? 'template' : 'text';
+
+    // Cooldown guard: 5 minutes per house_id + alert_type (tiny 10s guard on explicit test sends)
+    const cooldownMs = isTest ? 10_000 : 5 * 60 * 1000;
+    const cooldownKeyType = isTest ? `test_${phoneCheck.digits}` : alertType;
+    const remMs = whatsappCooldown.remainingMs(houseId, cooldownKeyType, Date.now(), cooldownMs);
+    if (remMs > 0) {
+      const retryAfterSec = Math.ceil(remMs / 1000);
+      res.status(429).json({
+        delivered: false,
+        dry_run: false,
+        code: 'COOLDOWN_ACTIVE',
+        retryAfterSec,
+        error: `Cooldown active for "${alertType}" — wait ${retryAfterSec}s before sending again.`,
+      });
+      return;
+    }
+
+    const preview = formatWhatsAppAlertMessage({
+      houseName,
+      severity,
+      alertType,
+      summary,
+      recommendation,
+    });
+
+    if (!waConfig) {
+      whatsappCooldown.recordSend(houseId, cooldownKeyType);
+      res.status(200).json(buildDryRunWhatsAppResponse(preview));
+      return;
+    }
+
+    const graphUrl = `https://graph.facebook.com/${waConfig.apiVersion}/${waConfig.phoneNumberId}/messages`;
+    const useTemplate = Boolean(waConfig.templateName && (requestedMode === 'template' || !isTest));
+    const metaPayload = useTemplate
+      ? {
+          messaging_product: 'whatsapp',
+          to: phoneCheck.digits,
+          type: 'template',
+          template: {
+            name: waConfig.templateName,
+            language: { code: 'en' },
+            components: [
+              {
+                type: 'body',
+                parameters: [
+                  { type: 'text', text: severity },
+                  { type: 'text', text: houseName },
+                  { type: 'text', text: `${alertType}: ${summary}` },
+                  { type: 'text', text: recommendation },
+                ],
+              },
+            ],
+          },
+        }
+      : {
+          messaging_product: 'whatsapp',
+          to: phoneCheck.digits,
+          type: 'text',
+          text: { body: preview },
+        };
+
+    try {
+      const metaRes = await fetch(graphUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${waConfig.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(metaPayload),
+      });
+      const metaJson = (await metaRes.json().catch(() => null)) as {
+        messages?: Array<{ id?: string }>;
+        error?: { message?: string };
+      } | null;
+
+      if (!metaRes.ok) {
+        const reason = metaJson?.error?.message || `Meta WhatsApp API returned HTTP ${metaRes.status}.`;
+        console.error('[AgriWatch WhatsApp] Meta API error:', reason);
+        res.status(502).json({
+          delivered: false,
+          dry_run: false,
+          code: 'WHATSAPP_API_ERROR',
+          error: reason,
+        });
+        return;
+      }
+
+      whatsappCooldown.recordSend(houseId, cooldownKeyType);
+      const messageId = metaJson?.messages?.[0]?.id;
+      res.status(200).json({
+        delivered: true,
+        dry_run: false,
+        message: messageId
+          ? `WhatsApp alert sent via Meta Cloud API (ID: ${messageId}).`
+          : 'WhatsApp alert sent via Meta Cloud API.',
+        messageId,
+        preview,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network error reaching Meta WhatsApp API.';
+      console.error('[AgriWatch WhatsApp] Dispatch failure:', msg);
+      res.status(502).json({
+        delivered: false,
+        dry_run: false,
+        code: 'WHATSAPP_NETWORK_ERROR',
+        error: msg,
+      });
+    }
+  });
+
+  app.post('/api/telemetry/ingest', async (req, res) => {
+    // 1. Verify authentication: either timing-safe device API key or Supabase Bearer JWT
+    const configuredDeviceKey = String(process.env.HARDWARE_INGEST_KEY || '').trim();
+    const rawDeviceKey = req.headers['x-device-api-key'];
+    const providedDeviceKey = typeof rawDeviceKey === 'string' ? rawDeviceKey.trim() : '';
+
+    let authenticatedViaDeviceKey = false;
+    if (configuredDeviceKey.length >= 16 && providedDeviceKey.length > 0) {
+      const a = Buffer.from(configuredDeviceKey);
+      const b = Buffer.from(providedDeviceKey);
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        authenticatedViaDeviceKey = true;
+      } else {
+        res.status(401).json({
+          status: 'unauthorized',
+          code: 'INVALID_DEVICE_KEY',
+          error: 'Provided x-device-api-key header is invalid.',
+          saved: false,
+        });
+        return;
+      }
+    }
+
+    let verifiedUserId: string | null = null;
+    if (!authenticatedViaDeviceKey) {
+      const auth = await verifyBearerTokenIfPresent(req, res, true);
+      if (!auth.ok || !auth.userId) return;
+      verifiedUserId = auth.userId;
+    }
+
+    // 2. Validate canonical payload schema
+    const parsed = validateIngestPayload(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({
+        status: 'invalid',
+        code: 'INVALID_INGEST_PAYLOAD',
+        error: parsed.error,
+        saved: false,
+      });
+      return;
+    }
+
+    const { houseId, tempC, rhPct, nh3Ppm, lightState, source, note, recordedAt } = parsed.data;
+    const admin = getSupabaseAdminClient();
+
+    let houseOwnerId: string | null = verifiedUserId;
+    let flockAgeDays: number | null = null;
+    let priorReadings: Array<{ temperature: number | null; humidity: number | null }> = [];
+
+    if (admin) {
+      const { data: house, error: houseErr } = await admin
+        .from('houses')
+        .select('id, user_id, flock_age_days')
+        .eq('id', houseId)
+        .maybeSingle();
+
+      if (houseErr) {
+        res.status(500).json({ error: 'Failed to verify house record.', saved: false });
+        return;
+      }
+      if (!house) {
+        res.status(404).json({
+          status: 'not_found',
+          code: 'HOUSE_NOT_FOUND',
+          error: 'Target house_id does not exist.',
+          saved: false,
+        });
+        return;
+      }
+      if (!authenticatedViaDeviceKey && house.user_id !== verifiedUserId) {
+        res.status(403).json({
+          status: 'forbidden',
+          code: 'FORBIDDEN',
+          error: 'You do not have permission to ingest telemetry for this house.',
+          saved: false,
+        });
+        return;
+      }
+
+      houseOwnerId = String(house.user_id);
+      flockAgeDays = typeof house.flock_age_days === 'number' ? house.flock_age_days : null;
+
+      // Load up to 4 most recent readings so frozen_flatline detection stays consistent
+      const { data: recentRows } = await admin
+        .from('sensor_readings')
+        .select('temperature_c, humidity_pct')
+        .eq('house_id', houseId)
+        .eq('user_id', houseOwnerId)
+        .order('recorded_at', { ascending: false })
+        .limit(4);
+
+      if (Array.isArray(recentRows)) {
+        priorReadings = recentRows
+          .slice()
+          .reverse()
+          .map((r) => ({
+            temperature: r.temperature_c === null ? null : Number(r.temperature_c),
+            humidity: r.humidity_pct === null ? null : Number(r.humidity_pct),
+          }));
+      }
+    }
+
+    // 3. Run canonical server-side fault validation & THI calculation
+    const fault = detectSensorFault(
+      { temp_c: tempC, rh_pct: rhPct },
+      priorReadings
+    );
+    const sensorHealth = fault.sensor_health;
+    const isFault = sensorHealth !== 'ok' || tempC === null || rhPct === null;
+    const thi = isFault ? null : calculateTHI(tempC, rhPct);
+    const thiCategory = isFault ? null : classifyThiCategory(thi, tempC);
+    const status = isFault
+      ? 'fault'
+      : thi !== null && thi >= 84
+      ? 'critical'
+      : thi !== null && thi >= 78
+      ? 'warning'
+      : 'normal';
+
+    if (!admin || !houseOwnerId) {
+      res.status(200).json({
+        status,
+        sensor_health: sensorHealth,
+        fault_reason: fault.reason ?? null,
+        thi,
+        thi_category: thiCategory,
+        source,
+        saved: false,
+        reason: 'SUPABASE_NOT_CONFIGURED',
+      });
+      return;
+    }
+
+    const { data: inserted, error: insertErr } = await admin
+      .from('sensor_readings')
+      .insert({
+        house_id: houseId,
+        user_id: houseOwnerId,
+        temperature_c: tempC,
+        humidity_pct: rhPct,
+        nh3_ppm: nh3Ppm,
+        thi,
+        thi_category: thiCategory,
+        light_state: lightState,
+        sensor_health: sensorHealth,
+        fault_reason: fault.reason ?? null,
+        flock_age_days: flockAgeDays,
+        source,
+        status,
+        note,
+        recorded_at: recordedAt,
+      })
+      .select('id, house_id, temperature_c, humidity_pct, nh3_ppm, thi, thi_category, light_state, sensor_health, source, is_simulated, status, recorded_at')
+      .single();
+
+    if (insertErr) {
+      console.error('[AgriWatch API] POST /api/telemetry/ingest insert error:', insertErr.message);
+      res.status(500).json({
+        status: 'error',
+        sensor_health: sensorHealth,
+        thi,
+        saved: false,
+        error: 'Failed to store ingested telemetry reading.',
+      });
+      return;
+    }
+
+    res.status(201).json({
+      status,
+      sensor_health: sensorHealth,
+      fault_reason: fault.reason ?? null,
+      thi,
+      thi_category: thiCategory,
+      source,
+      saved: true,
+      reading: inserted,
+    });
   });
 
   app.post('/api/chat', async (req, res) => {
+    const auth = await verifyBearerTokenIfPresent(req, res, false);
+    if (!auth.ok) return;
+
     const reqStart = Date.now();
 
     const { messages, farmContext } = req.body ?? {};

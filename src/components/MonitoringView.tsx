@@ -174,7 +174,7 @@ export function MonitoringView({
         </div>
 
         {/* Structured Vision & Hygiene Inspection Panel */}
-        <section className="xl:col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <section className="xl:col-span-5 rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
@@ -413,7 +413,7 @@ export function MonitoringView({
                     <div className="flex items-center gap-2">
                       <button
                         type="submit"
-                        className="rounded bg-[#14532D] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#166534] cursor-pointer"
+                        className="rounded-full bg-[#14532D] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#0B2B18] transition-colors cursor-pointer"
                       >
                         Save Verification
                       </button>
@@ -545,19 +545,33 @@ export function MonitoringView({
               </div>
             </>
           ) : (
-            <div className="rounded-lg border border-dashed border-slate-200 p-8 text-center">
-              <ScanLine className="w-6 h-6 text-slate-400 mx-auto" />
-              <p className="text-sm font-medium text-slate-700 mt-2">No snapshots captured yet</p>
-              <p className="text-xs text-slate-500 mt-1">
-                Load a looping video or webcam on CAM-01, then start continuous monitoring or click Inspect Frame Now.
-              </p>
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-3 pb-4 border-b border-slate-100">
+                <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-3">
+                  <p className="text-[11px] text-slate-500">Boxed Detections</p>
+                  <p className="font-mono text-2xl font-semibold text-slate-900 tabular-nums mt-0.5">—</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">Awaiting media</p>
+                </div>
+                <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-3">
+                  <p className="text-[11px] text-slate-500">Count Reliability</p>
+                  <p className="font-mono text-2xl font-semibold text-slate-900 tabular-nums mt-0.5">—</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">Awaiting media</p>
+                </div>
+              </div>
+              <div className="rounded-lg border border-dashed border-slate-200 p-6 text-center">
+                <ScanLine className="w-6 h-6 text-slate-400 mx-auto" />
+                <p className="text-sm font-medium text-slate-700 mt-2">No camera feed analyzed yet</p>
+                <p className="text-xs text-slate-500 mt-1">
+                  Upload a poultry photo/video or enable your webcam to run real AI bird detection and sensor fusion.
+                </p>
+              </div>
             </div>
           )}
         </section>
       </div>
 
       {/* Continuous Snapshot Log */}
-      <section className="rounded-xl border border-slate-200 bg-white p-5">
+      <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5">
         <div className="flex items-center justify-between gap-2 mb-3">
           <h3 className="text-sm font-semibold text-slate-900">
             CAM-01 Snapshot History · {farm.name} ({analyses.length})

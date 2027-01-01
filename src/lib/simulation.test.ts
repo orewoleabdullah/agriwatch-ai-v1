@@ -77,7 +77,7 @@ test('clampSliderValue clamps out-of-range and non-finite inputs', () => {
   assert.equal(clampSliderValue(Number.NaN, 10, 45), 10);
 });
 
-test('buildSampleDemoBundle produces SIMULATED readings and an active sensor-fusion alert', () => {
+test('buildSampleDemoBundle produces SIMULATED readings and environmental-only alerts with zero fake vision data', () => {
   const demoFarm: Farm = {
     id: 'farm_demo_test',
     userId: 'user_demo_test',
@@ -95,11 +95,12 @@ test('buildSampleDemoBundle produces SIMULATED readings and an active sensor-fus
   const bundle = buildSampleDemoBundle(demoFarm, demoFarm.userId, 1767225600000);
   assert.equal(bundle.readings.length, 6);
   assert.ok(bundle.readings.every((r) => r.source === 'simulation'));
-  assert.equal(bundle.analysis.imageSrc, '');
+  assert.equal('analysis' in bundle, false);
   assert.ok(bundle.alerts.length >= 1);
-  assert.equal(bundle.alerts[0].title, 'High-Confidence Heat Stress Warning');
-  assert.equal(bundle.alerts[0].confidenceLevel, 'high');
+  assert.ok(bundle.alerts.every((a) => a.category === 'environmental'));
+  assert.ok(bundle.alerts.every((a) => !a.sourceAnalysisId));
   assert.equal(bundle.alerts[0].readingSource, 'simulation');
+  assert.match(bundle.alerts[0].cameraSaw ?? '', /Vision data pending/i);
 });
 
 test('isRetryableAdvisorError and formatAdvisorFailureMessage distinguish timeout, rate limit, network, and fatal errors', () => {

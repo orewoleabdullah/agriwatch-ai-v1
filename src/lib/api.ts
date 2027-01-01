@@ -10,6 +10,7 @@ import type {
   VisionAnalysis,
 } from '../types';
 import type { ExtractedFrame } from './videoFrames';
+import { getSupabaseAccessToken } from './supabase';
 import {
   aggregateMultiFrameAnalysis,
   calculateAverageConfidence,
@@ -33,6 +34,67 @@ import { extractSseEvents } from './visionCache';
 
 export interface HealthStatus {
   geminiConfigured: boolean;
+  whatsappConfigured: boolean;
+}
+
+export interface WhatsAppDispatchPayload {
+  house_id?: string;
+  to_phone: string;
+  house_name: string;
+  severity: 'Warning' | 'Critical' | 'Info';
+  alert_type: string;
+  summary: string;
+  recommendation: string;
+  mode?: 'text' | 'template';
+  is_test?: boolean;
+}
+
+export interface WhatsAppDispatchResult {
+  delivered: boolean;
+  dry_run: boolean;
+  message: string;
+  preview?: string;
+  messageId?: string;
+  cooldownActive?: boolean;
+  retryAfterSec?: number;
+}
+
+export async function sendWhatsAppNotification(
+  payload: WhatsAppDispatchPayload
+): Promise<WhatsAppDispatchResult> {
+  const accessToken = await getSupabaseAccessToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+  const res = await fetch('/api/notifications/whatsapp', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => null);
+  if (res.status === 429) {
+    return {
+      delivered: false,
+      dry_run: false,
+      cooldownActive: true,
+      retryAfterSec: typeof data?.retryAfterSec === 'number' ? data.retryAfterSec : 300,
+      message: data?.error || 'Cooldown active — duplicate WhatsApp alert skipped.',
+    };
+  }
+  if (!res.ok || !data) {
+    const errMsg =
+      (data && typeof data.error === 'string' && data.error) ||
+      `WhatsApp notification failed (HTTP ${res.status}).`;
+    throw new Error(errMsg);
+  }
+  return {
+    delivered: Boolean(data.delivered),
+    dry_run: Boolean(data.dry_run),
+    message: String(data.message || ''),
+    preview: typeof data.preview === 'string' ? data.preview : undefined,
+    messageId: typeof data.messageId === 'string' ? data.messageId : undefined,
+  };
 }
 
 async function readApiErrorResponse(res: Response, endpoint: string, label: string): Promise<ApiError> {
@@ -76,13 +138,16 @@ export async function fetchApiHealth(): Promise<HealthStatus> {
     const res = await fetch('/api/health');
     if (!res.ok) {
       console.warn(`[AgriWatch API] /api/health returned HTTP ${res.status}`);
-      return { geminiConfigured: false };
+      return { geminiConfigured: false, whatsappConfigured: false };
     }
     const data = await res.json();
-    return { geminiConfigured: Boolean(data.geminiConfigured) };
+    return {
+      geminiConfigured: Boolean(data.geminiConfigured),
+      whatsappConfigured: Boolean(data.whatsappConfigured),
+    };
   } catch (err) {
     console.warn('[AgriWatch API] /api/health check failed:', err);
-    return { geminiConfigured: false };
+    return { geminiConfigured: false, whatsappConfigured: false };
   }
 }
 
@@ -130,9 +195,14 @@ export async function analyzeRealMediaFrames(params: {
 
   let res: Response;
   try {
+    const accessToken = await getSupabaseAccessToken();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
     res = await fetch('/api/analyze-vision', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       signal: controller.signal,
       body: JSON.stringify({
         frames: extractedFrames.map((f) => ({
@@ -524,7 +594,7 @@ export async function sendAssistantMessage(params: {
             : [],
           timestamp: latestAnalysis.timestamp,
         }
-      : 'No camera frames analyzed yet',
+      : 'No vision scans uploaded yet',
     activeCorrelatedAlerts:
       activeAlerts.length > 0
         ? activeAlerts.slice(0, 5).map((a) => ({
@@ -577,12 +647,17 @@ export async function sendAssistantMessage(params: {
     try {
       let res: Response;
       try {
+        const accessToken = await getSupabaseAccessToken();
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          ...(wantsStream ? { Accept: 'text/event-stream' } : {}),
+        };
+        if (accessToken) {
+          headers.Authorization = `Bearer ${accessToken}`;
+        }
         res = await fetch('/api/chat', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(wantsStream ? { Accept: 'text/event-stream' } : {}),
-          },
+          headers,
           signal: controller.signal,
           body: JSON.stringify({
             messages: payloadMessages,

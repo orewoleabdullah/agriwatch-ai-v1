@@ -4,6 +4,7 @@
   --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-serif-editorial: "Instrument Serif", Georgia, Cambria, "Times New Roman", serif;
 
   --color-forest-950: #0c2f1b;
   --color-forest-900: #14532d;
@@ -18,8 +19,8 @@
 @layer base {
   html {
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: #f8faf9;
+    color: #0b2b18;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
@@ -33,3 +34,137 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+.font-serif-editorial {
+  font-family: var(--font-serif-editorial);
+}
+
+.agri-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(11, 43, 24, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(11, 43, 24, 0.045) 1px, transparent 1px);
+  background-size: 36px 36px;
+}
+
+.agri-halftone-hero {
+  background-color: #166534;
+  background-image:
+    radial-gradient(rgba(255, 255, 255, 0.12) 1.2px, transparent 1.2px),
+    radial-gradient(rgba(11, 43, 24, 0.18) 1.2px, transparent 1.2px),
+    radial-gradient(ellipse 85% 65% at 50% 18%, #229651 0%, #15803d 42%, #14532d 78%, #0b2b18 100%);
+  background-size: 7px 7px, 7px 7px, 100% 100%;
+  background-position: 0 0, 3.5px 3.5px, 0 0;
+}
+
+.agri-halftone-card {
+  background-color: #198746;
+  background-image:
+    radial-gradient(rgba(220, 252, 231, 0.24) 1.25px, transparent 1.25px),
+    radial-gradient(rgba(11, 43, 24, 0.16) 1.15px, transparent 1.15px),
+    linear-gradient(155deg, #219653 0%, #15803d 52%, #115e32 100%);
+  background-size: 8px 8px, 8px 8px, 100% 100%;
+  background-position: 0 0, 4px 4px, 0 0;
+}
+
+.agri-halftone-soft {
+  background-color: #f3f7f4;
+  background-image: radial-gradient(rgba(20, 83, 45, 0.08) 1px, transparent 1px);
+  background-size: 10px 10px;
+}
+
+.agri-dither-footer {
+  background-image:
+    radial-gradient(rgba(255, 255, 255, 0.16) 1.1px, transparent 1.1px),
+    radial-gradient(rgba(11, 43, 24, 0.22) 1px, transparent 1px);
+  background-size: 6px 6px, 6px 6px;
+  background-position: 0 0, 3px 3px;
+}
+
+/* Mouse-reactive vibrant halftone emerald dot spotlight */
+@property --mx {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 50%;
+}
+@property --my {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 38%;
+}
+
+@keyframes emerald-ambient-drift {
+  0% {
+    --mx: 28%;
+    --my: 32%;
+  }
+  50% {
+    --mx: 72%;
+    --my: 56%;
+  }
+  100% {
+    --mx: 28%;
+    --my: 32%;
+  }
+}
+
+.emerald-reactive-glow {
+  background: radial-gradient(
+    420px circle at var(--mx, 50%) var(--my, 38%),
+    rgba(74, 222, 128, 0.36) 0%,
+    rgba(16, 185, 129, 0.18) 38%,
+    rgba(16, 185, 129, 0) 72%
+  );
+  transition: opacity 280ms ease;
+}
+
+.emerald-reactive-glow-subtle {
+  background: radial-gradient(
+    360px circle at var(--mx, 50%) var(--my, 42%),
+    rgba(74, 222, 128, 0.26) 0%,
+    rgba(16, 185, 129, 0.11) 42%,
+    rgba(16, 185, 129, 0) 72%
+  );
+  transition: opacity 280ms ease;
+}
+
+.emerald-reactive-dots {
+  background-image: radial-gradient(rgba(187, 247, 208, 0.82) 1.45px, transparent 1.45px);
+  background-size: 7px 7px;
+  -webkit-mask-image: radial-gradient(
+    240px circle at var(--mx, 50%) var(--my, 38%),
+    #000 0%,
+    rgba(0, 0, 0, 0.55) 42%,
+    transparent 74%
+  );
+  mask-image: radial-gradient(
+    240px circle at var(--mx, 50%) var(--my, 38%),
+    #000 0%,
+    rgba(0, 0, 0, 0.55) 42%,
+    transparent 74%
+  );
+  transition: opacity 260ms ease;
+}
+
+@media (hover: none) and (prefers-reduced-motion: no-preference) {
+  .emerald-ambient-surface {
+    animation: emerald-ambient-drift 14s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .emerald-reactive-glow,
+  .emerald-reactive-glow-subtle,
+  .emerald-reactive-dots {
+    transition: none !important;
+  }
+  .emerald-ambient-surface {
+    animation: none !important;
+  }
+}
+

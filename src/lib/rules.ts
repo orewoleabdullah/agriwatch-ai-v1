@@ -501,7 +501,9 @@ export function behaviorSignalLabel(signal: BehaviorSignal): string {
 }
 
 function summarizeCameraObservation(analysis: VisionAnalysis | undefined): string {
-  if (!analysis) return 'No camera frame analyzed yet.';
+  if (!analysis) {
+    return 'Vision data pending — upload media or enable camera to unlock correlated behavioral + environmental insights.';
+  }
   if (analysis.no_poultry_in_frame) {
     return analysis.non_poultry_detected
       ? 'No poultry detected in frame (non-poultry object/animal excluded).'

@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="630" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B2B18"/>
+      <stop offset="55%" stop-color="#0F3A21"/>
+      <stop offset="100%" stop-color="#082012"/>
+    </linearGradient>
+    <linearGradient id="accentLine" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#16A34A" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#22C55E" stop-opacity="0.9"/>
+      <stop offset="70%" stop-color="#16A34A" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#16A34A" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="chartFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#22C55E" stroke-opacity="0.08" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Background & Subtle Grid -->
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#grid)"/>
+
+  <!-- Ambient Emerald Glow -->
+  <circle cx="960" cy="240" r="290" fill="#16A34A" fill-opacity="0.12"/>
+  <circle cx="170" cy="540" r="220" fill="#14532D" fill-opacity="0.35"/>
+
+  <!-- Top & Bottom Accent Lines -->
+  <rect x="0" y="0" width="1200" height="4" fill="url(#accentLine)"/>
+  <rect x="0" y="626" width="1200" height="4" fill="url(#accentLine)"/>
+
+  <!-- Left Column: Brand Crest + Title + Feature Badges -->
+  <g transform="translate(76, 86)">
+    <!-- Crest Logo -->
+    <rect width="66" height="66" rx="16" fill="#14532D" stroke="#22C55E" stroke-opacity="0.65" stroke-width="2"/>
+    <path d="M33 12L49 19V32.5C49 42.5 42 50.5 33 53.5C24 50.5 17 42.5 17 32.5V19L33 12Z" fill="#0B2B18" stroke="#22C55E" stroke-width="2.2" stroke-linejoin="round"/>
+    <path d="M28.5 24.5C28.5 22.5 30 21 31.7 21.5C32.5 19.9 34.6 19.7 35.6 21.3C37 21 38.2 22.3 38 23.9C39.3 24.8 39.7 26.4 39 27.9C40.4 28.5 41.3 29.3 41.8 30C40.5 30.7 39.3 31 38.2 31.1C37.8 35.2 35.8 38.8 33 40.5C30.2 38.8 28.2 35.2 27.8 31.1C27.5 28.3 27.8 26.1 28.5 24.5Z" fill="#22C55E"/>
+    <circle cx="35" cy="29" r="1.6" fill="#ECFDF5"/>
+    <path d="M24 42L28.5 39L33 43.2L37.5 38L42 41" stroke="#86EFAC" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <text x="86" y="34" fill="#86EFAC" font-family="Plus Jakarta Sans, DM Sans, system-ui, sans-serif" font-size="18" font-weight="700" letter-spacing="2">PRECISION POULTRY INTELLIGENCE</text>
+    <text x="86" y="59" fill="#DCFCE7" fill-opacity="0.72" font-family="IBM Plex Mono, monospace" font-size="14" font-weight="500">CAM-01 · 2-Pass Vision · Supabase RLS</text>
+  </g>
+
+  <!-- Main Title -->
+  <text x="76" y="252" fill="#FFFFFF" font-family="Plus Jakarta Sans, DM Sans, system-ui, sans-serif" font-size="60" font-weight="800" letter-spacing="-1.5">AgriWatch AI</text>
+  <text x="76" y="308" fill="#86EFAC" font-family="Plus Jakarta Sans, DM Sans, system-ui, sans-serif" font-size="30" font-weight="600" letter-spacing="-0.5">Poultry CCTV &amp; Sensor Fusion</text>
+
+  <!-- Tagline -->
+  <text x="76" y="366" fill="#D1FAE5" fill-opacity="0.88" font-family="DM Sans, system-ui, sans-serif" font-size="22" font-weight="400">Continuous Early Warning Monitoring</text>
+  <text x="76" y="396" fill="#D1FAE5" fill-opacity="0.88" font-family="DM Sans, system-ui, sans-serif" font-size="22" font-weight="400">for Modern Poultry Farms</text>
+
+  <!-- Feature Badges (2x2 clean grid) -->
+  <g transform="translate(76, 444)" font-family="DM Sans, system-ui, sans-serif" font-size="16" font-weight="600">
+    <rect x="0" y="0" width="212" height="44" rx="10" fill="#14532D" fill-opacity="0.85" stroke="#22C55E" stroke-opacity="0.45" stroke-width="1.5"/>
+    <circle cx="22" cy="22" r="5" fill="#4ADE80"/>
+    <text x="38" y="28" fill="#ECFDF5">Computer Vision</text>
+
+    <rect x="228" y="0" width="266" height="44" rx="10" fill="#14532D" fill-opacity="0.85" stroke="#22C55E" stroke-opacity="0.45" stroke-width="1.5"/>
+    <circle cx="250" cy="22" r="5" fill="#4ADE80"/>
+    <text x="266" y="28" fill="#ECFDF5">Environmental Telemetry</text>
+
+    <rect x="0" y="60" width="240" height="44" rx="10" fill="#14532D" fill-opacity="0.85" stroke="#22C55E" stroke-opacity="0.45" stroke-width="1.5"/>
+    <circle cx="22" cy="82" r="5" fill="#FBBF24"/>
+    <text x="38" y="88" fill="#ECFDF5">THI Threshold Alerts</text>
+
+    <rect x="256" y="60" width="166" height="44" rx="10" fill="#14532D" fill-opacity="0.85" stroke="#22C55E" stroke-opacity="0.45" stroke-width="1.5"/>
+    <circle cx="278" cy="82" r="5" fill="#4ADE80"/>
+    <text x="294" y="88" fill="#ECFDF5">AI Advisor</text>
+  </g>
+
+  <!-- Right Column: Stylized CCTV Bounding Box + Telemetry Mock -->
+  <g transform="translate(658, 96)">
+    <!-- Outer Card Frame -->
+    <rect width="466" height="438" rx="18" fill="#071C10" stroke="#22C55E" stroke-opacity="0.35" stroke-width="1.5"/>
+
+    <!-- Top Card Bar -->
+    <rect x="0" y="0" width="466" height="46" rx="18" fill="#0E331D"/>
+    <rect x="0" y="28" width="466" height="18" fill="#0E331D"/>
+    <circle cx="24" cy="23" r="5" fill="#22C55E"/>
+    <text x="38" y="28" fill="#DCFCE7" font-family="IBM Plex Mono, monospace" font-size="13" font-weight="600">CAM-01 · ZONE L / C / R</text>
+    <text x="358" y="28" fill="#FBBF24" font-family="IBM Plex Mono, monospace" font-size="12" font-weight="600">SIMULATED</text>
+
+    <!-- Vision Viewport Mock with 3 Zones & Bounding Boxes -->
+    <rect x="20" y="64" width="426" height="196" rx="12" fill="#0C2617" stroke="#16A34A" stroke-opacity="0.3" stroke-width="1"/>
+    <!-- Zone dividers -->
+    <line x1="162" y1="64" x2="162" y2="260" stroke="#22C55E" stroke-opacity="0.28" stroke-dasharray="5 5"/>
+    <line x1="304" y1="64" x2="304" y2="260" stroke="#22C55E" stroke-opacity="0.28" stroke-dasharray="5 5"/>
+    <text x="34" y="86" fill="#86EFAC" fill-opacity="0.7" font-family="IBM Plex Mono, monospace" font-size="11">LEFT</text>
+    <text x="176" y="86" fill="#86EFAC" fill-opacity="0.7" font-family="IBM Plex Mono, monospace" font-size="11">CENTER</text>
+    <text x="318" y="86" fill="#86EFAC" fill-opacity="0.7" font-family="IBM Plex Mono, monospace" font-size="11">RIGHT</text>
+
+    <!-- Bounding Boxes (foreground + background occluded) -->
+    <rect x="44" y="128" width="68" height="58" rx="4" stroke="#4ADE80" stroke-width="2" fill="#22C55E" fill-opacity="0.1"/>
+    <rect x="44" y="112" width="48" height="16" rx="3" fill="#16A34A"/>
+    <text x="49" y="124" fill="#052E16" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="700">94% FG</text>
+
+    <rect x="116" y="108" width="42" height="36" rx="4" stroke="#86EFAC" stroke-width="1.5" stroke-dasharray="4 2" fill="#22C55E" fill-opacity="0.06"/>
+
+    <rect x="186" y="138" width="76" height="62" rx="4" stroke="#4ADE80" stroke-width="2" fill="#22C55E" fill-opacity="0.1"/>
+    <rect x="186" y="122" width="52" height="16" rx="3" fill="#16A34A"/>
+    <text x="191" y="134" fill="#052E16" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="700">91% OC</text>
+
+    <rect x="234" y="102" width="38" height="32" rx="4" stroke="#86EFAC" stroke-width="1.5" stroke-dasharray="4 2" fill="#22C55E" fill-opacity="0.06"/>
+
+    <rect x="334" y="132" width="70" height="56" rx="4" stroke="#4ADE80" stroke-width="2" fill="#22C55E" fill-opacity="0.1"/>
+    <rect x="334" y="116" width="48" height="16" rx="3" fill="#16A34A"/>
+    <text x="339" y="128" fill="#052E16" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="700">89% BG</text>
+
+    <!-- Bottom Telemetry KPIs -->
+    <g transform="translate(20, 278)">
+      <rect x="0" y="0" width="134" height="56" rx="10" fill="#0E331D" stroke="#22C55E" stroke-opacity="0.25"/>
+      <text x="14" y="21" fill="#86EFAC" font-family="IBM Plex Mono, monospace" font-size="11">TEMP</text>
+      <text x="14" y="44" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="22" font-weight="700">28.4°C</text>
+
+      <rect x="146" y="0" width="134" height="56" rx="10" fill="#0E331D" stroke="#22C55E" stroke-opacity="0.25"/>
+      <text x="160" y="21" fill="#86EFAC" font-family="IBM Plex Mono, monospace" font-size="11">HUMIDITY</text>
+      <text x="160" y="44" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="22" font-weight="700">66.0%</text>
+
+      <rect x="292" y="0" width="134" height="56" rx="10" fill="#0E331D" stroke="#FBBF24" stroke-opacity="0.4"/>
+      <text x="306" y="21" fill="#FDE68A" font-family="IBM Plex Mono, monospace" font-size="11">THI INDEX</text>
+      <text x="306" y="44" fill="#FEF3C7" font-family="IBM Plex Mono, monospace" font-size="22" font-weight="700">78.3</text>
+    </g>
+
+    <!-- Telemetry Sparkline Chart -->
+    <g transform="translate(20, 350)">
+      <rect width="426" height="68" rx="10" fill="#0B2416" stroke="#22C55E" stroke-opacity="0.2"/>
+      <path d="M14 52 C52 46, 86 44, 128 38 C168 32, 204 40, 248 28 C292 16, 332 22, 372 18 L412 14 L412 60 L14 60 Z" fill="url(#chartFill)"/>
+      <path d="M14 52 C52 46, 86 44, 128 38 C168 32, 204 40, 248 28 C292 16, 332 22, 372 18 L412 14" stroke="#4ADE80" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+      <circle cx="412" cy="14" r="4" fill="#86EFAC"/>
+    </g>
+  </g>
+</svg>

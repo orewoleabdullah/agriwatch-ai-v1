@@ -452,7 +452,7 @@ export function AssistantView({
   return (
     <div className="space-y-3.5 flex flex-col lg:h-[calc(100vh-140px)] lg:min-h-[580px]">
       {/* Farm-Specific Timeline Context Header */}
-      <section className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 shrink-0">
+      <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] px-5 py-3.5 shrink-0">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -486,7 +486,7 @@ export function AssistantView({
               · Latest frame:{' '}
               {latestAnalysis
                 ? `${latestAnalysis.total_detected_chickens} birds (${latestAnalysis.activity_level})`
-                : 'none yet'}
+                : 'No vision scans uploaded yet'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 self-start lg:self-auto shrink-0">
@@ -578,7 +578,7 @@ export function AssistantView({
       )}
 
       {/* Chat Thread */}
-      <section className="flex-1 min-h-[260px] max-h-[55vh] lg:min-h-0 lg:max-h-none overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-5">
+      <section className="flex-1 min-h-[260px] max-h-[55vh] lg:min-h-0 lg:max-h-none overflow-y-auto rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-4 sm:p-5 space-y-5">
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center py-8">
             <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-center text-blue-600">
@@ -755,7 +755,7 @@ export function AssistantView({
 
         {sending && !streamingMessageId && (
           <div className="flex items-start gap-3" role="status" aria-live="polite">
-            <div className="w-8 h-8 rounded-lg bg-[#14532D] text-white flex items-center justify-center shrink-0 mt-0.5">
+            <div className="w-8 h-8 rounded-full bg-[#14532D] text-white flex items-center justify-center shrink-0 mt-0.5">
               <Loader2 className="w-4 h-4 animate-spin" />
             </div>
             <div className="flex-1 max-w-[85%] lg:max-w-[70%] rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 space-y-2">
@@ -936,7 +936,7 @@ export function AssistantView({
             type="submit"
             disabled={sending || !inputValue.trim()}
             aria-label="Send message"
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#14532D] px-4 sm:px-5 py-3 text-sm font-medium text-white hover:bg-[#166534] transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0 min-h-[44px] min-w-[44px]"
+            className="inline-flex items-center justify-center gap-2 rounded-full bg-[#14532D] px-5 py-3 text-sm font-semibold text-white hover:bg-[#0B2B18] transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0 min-h-[44px] min-w-[44px]"
           >
             <Send className="w-4 h-4" />
             <span className="hidden sm:inline">Send</span>

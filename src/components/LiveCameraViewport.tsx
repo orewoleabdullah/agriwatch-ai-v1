@@ -283,9 +283,9 @@ export function LiveCameraViewport({
   const canInspect = (isContinuousStream || hasUploadedImage) && !inspecting && !mediaLoading;
 
   return (
-    <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+    <div className="rounded-2xl border border-gray-200 bg-white overflow-hidden shadow-[0_1px_8px_rgba(11,43,24,0.03)]">
       {/* Top CCTV Control Header */}
-      <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
+      <div className="px-4 py-3 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="font-mono text-xs font-semibold text-slate-900">{cameraId}</span>
           <span aria-hidden="true" className="text-slate-300">
@@ -341,7 +341,7 @@ export function LiveCameraViewport({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-[#0B2B18] hover:bg-gray-50 cursor-pointer whitespace-nowrap transition-colors"
           >
             <Upload className="w-3.5 h-3.5" />
             <span>Upload Media</span>
@@ -349,10 +349,10 @@ export function LiveCameraViewport({
           <button
             type="button"
             onClick={streamSource === 'webcam' ? onStopStream : onStartWebcam}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap transition-colors ${
               streamSource === 'webcam'
                 ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
-                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                : 'border-gray-200 bg-white text-[#0B2B18] hover:bg-gray-50'
             }`}
           >
             {streamSource === 'webcam' ? (
@@ -484,28 +484,30 @@ export function LiveCameraViewport({
             className="w-full h-full object-contain"
           />
         ) : (
-          <div className="text-center px-4 py-6 sm:px-6 sm:py-8 max-w-md text-slate-200">
-            <Camera className="w-8 h-8 sm:w-9 sm:h-9 text-slate-500 mx-auto" />
-            <p className="text-sm font-semibold mt-2.5 sm:mt-3">CAM-01 Ready for Live Feed</p>
-            <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-              Upload a poultry video (.mp4/.webm/.mov) or image (.jpg/.png/.webp), or connect your live webcam. Gemini Vision inspects frames automatically on your selected interval.
+          <div className="text-center px-5 py-7 sm:px-8 sm:py-9 max-w-md text-slate-200">
+            <div className="w-11 h-11 rounded-xl bg-slate-800/90 border border-slate-700 flex items-center justify-center mx-auto">
+              <Camera className="w-5 h-5 text-emerald-400" />
+            </div>
+            <p className="text-base font-semibold text-white mt-3">No camera feed analyzed yet</p>
+            <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">
+              Upload a poultry photo/video or enable your webcam to run real AI bird detection and sensor fusion.
             </p>
-            <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
+            <div className="flex flex-wrap items-center justify-center gap-2.5 mt-5">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#16A34A] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#15803D] cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#15803D] px-4 py-2 text-xs font-semibold text-white hover:bg-[#166534] transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Upload className="w-3.5 h-3.5" />
-                <span>Upload Video or Image</span>
+                <span>Upload Photo / Video</span>
               </button>
               <button
                 type="button"
                 onClick={onStartWebcam}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-600 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/25 bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-white/20 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Video className="w-3.5 h-3.5" />
-                <span>Use Live Webcam</span>
+                <span>Enable Camera</span>
               </button>
             </div>
           </div>
@@ -591,10 +593,10 @@ export function LiveCameraViewport({
       )}
 
       {/* Continuous Monitoring / Spot Check Action Bar */}
-      <div className="px-4 py-3 bg-slate-50/70 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+      <div className="px-4 py-3 bg-[#F8FAF9] border-t border-gray-100 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           {hasUploadedImage ? (
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 pr-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-700 pr-2">
               <FileImage className="w-3.5 h-3.5 text-[#14532D]" />
               <span>Spot Check — Image Mode</span>
             </span>
@@ -603,10 +605,10 @@ export function LiveCameraViewport({
               type="button"
               onClick={onToggleMonitoring}
               disabled={!isContinuousStream || (rateLimitCooldownSec > 0 && !monitoringActive)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors ${
                 monitoringActive
                   ? 'bg-amber-600 text-white hover:bg-amber-700'
-                  : 'bg-[#14532D] text-white hover:bg-[#166534]'
+                  : 'bg-[#14532D] text-white hover:bg-[#0B2B18]'
               }`}
             >
               {monitoringActive ? (
@@ -627,10 +629,10 @@ export function LiveCameraViewport({
             type="button"
             onClick={onInspectNow}
             disabled={!canInspect || rateLimitCooldownSec > 0}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors ${
               hasUploadedImage
-                ? 'bg-[#14532D] text-white hover:bg-[#166534]'
-                : 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                ? 'bg-[#14532D] text-white hover:bg-[#0B2B18]'
+                : 'border border-gray-200 bg-white text-[#0B2B18] hover:bg-gray-50'
             }`}
           >
             {inspecting ? (

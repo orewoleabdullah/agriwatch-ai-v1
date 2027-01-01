@@ -130,6 +130,8 @@ export interface FarmThresholds {
   recoveryDeadbandC?: number;
 }
 
+export type WhatsAppMinSeverity = 'Warning' | 'Critical';
+
 export interface Farm {
   id: string;
   userId: string;
@@ -141,6 +143,9 @@ export interface Farm {
   thresholdMode?: ThresholdMode;
   lightState?: LightState;
   thresholds: FarmThresholds;
+  whatsappEnabled?: boolean;
+  whatsappNumber?: string;
+  whatsappMinSeverity?: WhatsAppMinSeverity;
   createdAt: string;
 }
 
@@ -220,6 +225,7 @@ export interface VisionAnalysis {
   captureMode?: 'live_cctv_snapshot' | 'manual_inspect' | 'uploaded_media';
   label: string;
   imageSrc: string;
+  imagePath?: string;
   mediaType: 'image' | 'video_frame';
   total_detected_chickens: number;
   average_chicken_count?: number;

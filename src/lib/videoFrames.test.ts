@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ANALYSIS_IMAGE_MAX_WIDTH,
+  ANALYSIS_IMAGE_QUALITY,
   computeContainedRect,
   computeEvenSampleTimestamps,
+  computeResizedDimensions,
+  dataUrlToBlob,
+  DEFAULT_FRAME_MAX_WIDTH,
+  DEFAULT_JPEG_QUALITY,
   formatFileSize,
   formatWebcamError,
   MAX_UPLOAD_BYTES,
@@ -172,4 +178,21 @@ test('formatWebcamError classifies expected permission/device rejections and pre
   assert.equal(unexpected.isExpectedRejection, false);
   assert.match(unexpected.message, /Driver crash/);
 });
+
+test('computeResizedDimensions caps still images at 1024px (0.82) and live-stream frames at 800px (0.75)', () => {
+  assert.equal(ANALYSIS_IMAGE_MAX_WIDTH, 1024);
+  assert.equal(ANALYSIS_IMAGE_QUALITY, 0.82);
+  assert.equal(DEFAULT_FRAME_MAX_WIDTH, 800);
+  assert.equal(DEFAULT_JPEG_QUALITY, 0.75);
+  assert.deepEqual(computeResizedDimensions(1920, 1080), { width: 1024, height: 576 });
+  assert.deepEqual(computeResizedDimensions(1080, 1920), { width: 576, height: 1024 });
+  assert.deepEqual(computeResizedDimensions(1920, 1080, DEFAULT_FRAME_MAX_WIDTH), { width: 800, height: 450 });
+  assert.deepEqual(computeResizedDimensions(500, 400), { width: 500, height: 400 });
+
+  const blob = dataUrlToBlob('data:image/jpeg;base64,/9j/4AAQ');
+  assert.equal(blob.type, 'image/jpeg');
+  assert.ok(blob.size > 0);
+  assert.throws(() => dataUrlToBlob('not-a-data-url'), /Invalid image data URL/i);
+});
+
 

@@ -31,6 +31,7 @@ import {
   readingSourceLabel,
 } from '../lib/rules';
 import { resolveEffectiveThresholds, sensorHealthLabel } from '../lib/domainPhysics';
+import { readingSourceBadgeText, validateManualReadingInput } from '../lib/authBearer';
 import {
   clampSliderValue,
   computeColdPresetTemp,
@@ -43,6 +44,7 @@ import {
 } from '../lib/simulation';
 import { TelemetryChart } from './TelemetryChart';
 import { CorrelationCard } from './CorrelationCard';
+import { HardwareSetupCard } from './HardwareSetupCard';
 
 interface EnvironmentViewProps {
   farm: Farm;
@@ -249,9 +251,14 @@ export function EnvironmentView({
   // Timestamped manual entry form
   const [manualTemp, setManualTemp] = useState('');
   const [manualHum, setManualHum] = useState('');
+  const [manualNh3, setManualNh3] = useState('');
+  const [manualLightState, setManualLightState] = useState<LightState>(
+    () => farm.lightState ?? 'lights_on'
+  );
   const [manualTime, setManualTime] = useState(() => toLocalDatetimeInputValue(new Date()));
   const [manualNote, setManualNote] = useState('');
   const [manualError, setManualError] = useState<string | null>(null);
+  const [manualConfirmation, setManualConfirmation] = useState<string | null>(null);
 
   // CSV / JSON file upload preview (can Import All OR Load as Synced Replay)
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -325,33 +332,43 @@ export function EnvironmentView({
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setManualError(null);
-    const temp = Number(manualTemp);
-    const hum = Number(manualHum);
-    const parsedDate = new Date(manualTime);
+    setManualConfirmation(null);
 
-    if (manualTemp.trim() === '' || !Number.isFinite(temp) || temp < -20 || temp > 60) {
-      setManualError('Enter a valid temperature between -20°C and 60°C.');
-      return;
-    }
-    if (manualHum.trim() === '' || !Number.isFinite(hum) || hum < 0 || hum > 100) {
-      setManualError('Enter a valid humidity between 0% and 100%.');
-      return;
-    }
-    if (Number.isNaN(parsedDate.getTime())) {
-      setManualError('Select a valid reading timestamp.');
-      return;
-    }
-
-    onAddManualReading({
-      temperature: Number(temp.toFixed(1)),
-      humidity: Number(hum.toFixed(1)),
-      timestamp: parsedDate.toISOString(),
-      source: 'manual_entry',
-      note: manualNote.trim() || undefined,
+    const validated = validateManualReadingInput({
+      temperatureText: manualTemp,
+      humidityText: manualHum,
+      nh3Text: manualNh3,
+      lightState: manualLightState,
+      timestampText: manualTime,
+      noteText: manualNote,
     });
+
+    if (!validated.ok) {
+      // Keep user input intact so they can fix values immediately
+      setManualError(validated.error);
+      return;
+    }
+
+    const { temperature, humidity, nh3Ppm, lightState, timestamp, note, thi } = validated.data;
+    onAddManualReading({
+      temperature,
+      humidity,
+      nh3Ppm,
+      lightState,
+      timestamp,
+      source: 'manual_entry',
+      note,
+    });
+
+    const thiPart = thi !== null ? ` · THI ${thi.toFixed(1)}` : '';
+    const nh3Part = nh3Ppm !== null ? ` · NH₃ ${nh3Ppm.toFixed(1)} ppm` : '';
+    setManualConfirmation(
+      `Saved · ${temperature.toFixed(1)}°C / ${humidity.toFixed(0)}% RH${nh3Part}${thiPart} · Source: MANUAL`
+    );
 
     setManualTemp('');
     setManualHum('');
+    setManualNh3('');
     setManualNote('');
     setManualTime(toLocalDatetimeInputValue(new Date()));
   };
@@ -439,7 +456,7 @@ export function EnvironmentView({
         {/* Manual Presenter Controls */}
         <section
           aria-labelledby="presenter-controls-heading"
-          className="xl:col-span-6 rounded-xl border border-slate-200 bg-white p-5 flex flex-col justify-between gap-5"
+          className="xl:col-span-6 rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 flex flex-col justify-between gap-5"
         >
           <div className="space-y-4">
             <div className="flex items-start justify-between gap-3">
@@ -593,7 +610,7 @@ export function EnvironmentView({
             <button
               type="button"
               onClick={() => handleApplyLiveAdjustment()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534] cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#14532D] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0B2B18] transition-colors cursor-pointer"
             >
               <Thermometer className="w-3.5 h-3.5" />
               <span>Apply Live Reading</span>
@@ -607,7 +624,7 @@ export function EnvironmentView({
         {/* Automatic Simulated Sensor Stream */}
         <section
           aria-labelledby="auto-simulation-heading"
-          className="xl:col-span-6 rounded-xl border border-slate-200 bg-white p-5 flex flex-col justify-between gap-4"
+          className="xl:col-span-6 rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 flex flex-col justify-between gap-4"
         >
           <div className="space-y-4">
             <div className="flex items-start justify-between gap-3">
@@ -706,7 +723,7 @@ export function EnvironmentView({
                 <button
                   type="button"
                   onClick={handleStartAutoSim}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#14532D] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#166534] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[#14532D] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0B2B18] transition-colors cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5" />
                   <span>Start</span>
@@ -763,7 +780,7 @@ export function EnvironmentView({
       {/* CSV/JSON Sensor Replay & Manual Timestamped Entry */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* CSV / JSON Upload & Synchronized Replay */}
-        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-4">
           <div className="flex items-start justify-between gap-3">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
@@ -828,7 +845,7 @@ export function EnvironmentView({
                     setPendingImport(null);
                   }}
                   disabled={pendingImport.rows.length === 0}
-                  className="rounded-lg bg-[#14532D] px-3 py-1.5 font-medium text-white hover:bg-[#166534] cursor-pointer disabled:opacity-50"
+                  className="rounded-full bg-[#14532D] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0B2B18] transition-colors cursor-pointer disabled:opacity-50"
                 >
                   Load as Synced Replay
                 </button>
@@ -919,45 +936,94 @@ export function EnvironmentView({
         </section>
 
         {/* Manual Timestamped Entry */}
-        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">Log Timestamped Reading</h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Record a historical thermometer/hygrometer log for {farm.name}.
-            </p>
+        <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Log Manual Reading</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Record a physical thermometer/hygrometer check for {farm.name}. Runs through canonical THI &amp; fault validation.
+              </p>
+            </div>
+            <span className="inline-flex items-center rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-mono font-semibold text-emerald-800 tracking-wide">
+              MANUAL
+            </span>
           </div>
 
-          <form onSubmit={handleManualSubmit} className="space-y-3">
+          <form onSubmit={handleManualSubmit} noValidate className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label htmlFor="manual-temp" className="block text-xs font-medium text-slate-700 mb-1">
-                  Temperature (°C)
+                  Temperature (°C) <span className="text-red-600">*</span>
                 </label>
                 <input
                   id="manual-temp"
                   type="number"
+                  inputMode="decimal"
                   step="0.1"
                   required
                   value={manualTemp}
-                  onChange={(e) => setManualTemp(e.target.value)}
-                  placeholder="e.g. 27.4"
+                  onChange={(e) => {
+                    setManualTemp(e.target.value);
+                    if (manualError) setManualError(null);
+                  }}
+                  placeholder="e.g. 28.5"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
                 />
               </div>
               <div>
                 <label htmlFor="manual-hum" className="block text-xs font-medium text-slate-700 mb-1">
-                  Humidity (% RH)
+                  Relative Humidity (% RH) <span className="text-red-600">*</span>
                 </label>
                 <input
                   id="manual-hum"
                   type="number"
+                  inputMode="decimal"
                   step="0.1"
                   required
                   value={manualHum}
-                  onChange={(e) => setManualHum(e.target.value)}
-                  placeholder="e.g. 58"
+                  onChange={(e) => {
+                    setManualHum(e.target.value);
+                    if (manualError) setManualError(null);
+                  }}
+                  placeholder="e.g. 62"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
                 />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="manual-nh3" className="block text-xs font-medium text-slate-700 mb-1">
+                  NH₃ / Ammonia (ppm) <span className="text-slate-400 font-normal">optional</span>
+                </label>
+                <input
+                  id="manual-nh3"
+                  type="number"
+                  inputMode="decimal"
+                  step="0.1"
+                  value={manualNh3}
+                  onChange={(e) => {
+                    setManualNh3(e.target.value);
+                    if (manualError) setManualError(null);
+                  }}
+                  placeholder="Leave blank if unmeasured"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
+                />
+              </div>
+              <div>
+                <label htmlFor="manual-light" className="block text-xs font-medium text-slate-700 mb-1">
+                  Light State <span className="text-slate-400 font-normal">optional</span>
+                </label>
+                <select
+                  id="manual-light"
+                  value={manualLightState}
+                  onChange={(e) => setManualLightState(e.target.value as LightState)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#14532D]/30 cursor-pointer"
+                >
+                  <option value="lights_on">Lights On</option>
+                  <option value="lights_off">Lights Off</option>
+                  <option value="unknown">Unknown</option>
+                </select>
               </div>
             </div>
 
@@ -977,34 +1043,51 @@ export function EnvironmentView({
               </div>
               <div>
                 <label htmlFor="manual-note" className="block text-xs font-medium text-slate-700 mb-1">
-                  Note (optional)
+                  Note <span className="text-slate-400 font-normal">optional</span>
                 </label>
                 <input
                   id="manual-note"
                   type="text"
                   value={manualNote}
                   onChange={(e) => setManualNote(e.target.value)}
-                  placeholder="e.g. Midday wall sensor"
+                  placeholder="e.g. Afternoon thermometer check"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#14532D]/30"
                 />
               </div>
             </div>
 
-            {manualError && <p className="text-xs text-red-600">{manualError}</p>}
+            {manualError && (
+              <p
+                role="alert"
+                className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700"
+              >
+                {manualError}
+              </p>
+            )}
+
+            {manualConfirmation && (
+              <p
+                role="status"
+                aria-live="polite"
+                className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-mono font-medium text-emerald-900"
+              >
+                {manualConfirmation}
+              </p>
+            )}
 
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#14532D] px-4 py-2 text-xs font-medium text-white hover:bg-[#166534] cursor-pointer"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-full bg-[#14532D] px-5 py-2 text-xs font-semibold text-white hover:bg-[#0B2B18] transition-colors cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>Save Reading</span>
+              <span>Log Manual Reading</span>
             </button>
           </form>
         </section>
       </div>
 
       {/* Summary & Graph */}
-      <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+      <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-4">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1048,7 +1131,7 @@ export function EnvironmentView({
       </section>
 
       {/* Reading Log Table */}
-      <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+      <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="flex items-center gap-3">
             <h3 className="text-base font-semibold text-slate-900">
@@ -1211,17 +1294,25 @@ export function EnvironmentView({
                         </span>
                       </td>
                       <td className="py-2.5 px-3">
-                        <span
-                          className={`inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-                            readingSourceLabel(reading.source) === 'Manual Entry'
-                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200/70'
-                              : readingSourceLabel(reading.source) === 'CSV Import'
-                              ? 'bg-blue-50 text-blue-800 border border-blue-200/70'
-                              : 'bg-amber-50 text-amber-800 border border-amber-200/70'
-                          }`}
-                        >
-                          {readingSourceLabel(reading.source)}
-                        </span>
+                        {(() => {
+                          const badge = readingSourceBadgeText(reading.source);
+                          const badgeCls =
+                            badge === 'MANUAL'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : badge === 'CSV'
+                              ? 'bg-blue-50 text-blue-800 border-blue-200'
+                              : badge === 'HARDWARE'
+                              ? 'bg-purple-50 text-purple-800 border-purple-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200';
+                          return (
+                            <span
+                              title={readingSourceLabel(reading.source)}
+                              className={`inline-flex items-center rounded border px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wide whitespace-nowrap ${badgeCls}`}
+                            >
+                              {badge}
+                            </span>
+                          );
+                        })()}
                       </td>
                       <td className="py-2.5 pl-3 text-right">
                         <button
@@ -1241,6 +1332,9 @@ export function EnvironmentView({
           </table>
         </div>
       </section>
+
+      {/* Collapsible ESP32 / Hardware Ingestion Setup Guide */}
+      <HardwareSetupCard farm={farm} />
     </div>
   );
 }
