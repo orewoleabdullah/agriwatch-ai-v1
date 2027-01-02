@@ -45,12 +45,14 @@ import {
 import { TelemetryChart } from './TelemetryChart';
 import { CorrelationCard } from './CorrelationCard';
 import { HardwareSetupCard } from './HardwareSetupCard';
+import { isReadingInvalidOrFault, plainSourceLabel, type ViewMode } from '../lib/farmerCopy';
 
 interface EnvironmentViewProps {
   farm: Farm;
   readings: SensorReading[];
   latestReading?: SensorReading;
   correlationInsight: CorrelationInsight;
+  viewMode?: ViewMode;
   focusReadingId?: string | null;
   onClearFocusReading?: () => void;
   onAddManualReading: (input: {
@@ -92,6 +94,7 @@ export function EnvironmentView({
   readings,
   latestReading,
   correlationInsight,
+  viewMode = 'simple',
   focusReadingId,
   onClearFocusReading,
   onAddManualReading,
@@ -111,6 +114,7 @@ export function EnvironmentView({
   onClearReplay,
   onChangeReplayInterval,
 }: EnvironmentViewProps) {
+  const [simpleTab, setSimpleTab] = useState<'manual' | 'demo'>('manual');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | ReadingStatus>('all');
   const [confirmClear, setConfirmClear] = useState(false);
@@ -387,8 +391,172 @@ export function EnvironmentView({
   );
   const isLightsOff = farm.lightState === 'lights_off';
 
+  if (viewMode === 'simple' && simpleTab === 'manual') {
+    const simpleHistory = [...readings].slice(-8).reverse();
+    return (
+      <div className="space-y-5 max-w-3xl mx-auto">
+        <section className="rounded-3xl border border-gray-200 bg-white p-5 sm:p-6 shadow-[0_2px_12px_rgba(11,43,24,0.03)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div>
+            <h2 className="font-display text-2xl font-bold text-[#0B2B18]">Room Heat &amp; Air</h2>
+            <p className="text-sm text-gray-500 mt-0.5">
+              Save the temperature and humidity inside {farm.name}.
+            </p>
+          </div>
+          <div
+            className="flex items-center gap-1 p-1 bg-[#F3F7F4] rounded-full self-start sm:self-auto"
+            role="tablist"
+            aria-label="Room heat mode"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={true}
+              onClick={() => setSimpleTab('manual')}
+              className="px-3.5 py-2 text-xs font-semibold rounded-full bg-white text-[#0B2B18] shadow-sm cursor-pointer whitespace-nowrap"
+            >
+              Save Temperature
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={false}
+              onClick={() => setSimpleTab('demo')}
+              className="px-3.5 py-2 text-xs font-semibold rounded-full text-gray-600 hover:text-[#0B2B18] cursor-pointer whitespace-nowrap"
+            >
+              Demo Controls
+            </button>
+          </div>
+        </section>
+
+        <section className="rounded-3xl border border-gray-200 bg-white p-5 sm:p-7 shadow-[0_2px_12px_rgba(11,43,24,0.03)] space-y-5">
+          <form onSubmit={handleManualSubmit} noValidate className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label
+                  htmlFor="simple-manual-temp"
+                  className="block text-sm font-semibold text-[#0B2B18] mb-1.5"
+                >
+                  Heat / Temperature (°C)
+                </label>
+                <input
+                  id="simple-manual-temp"
+                  type="number"
+                  inputMode="decimal"
+                  step="0.1"
+                  required
+                  value={manualTemp}
+                  onChange={(e) => {
+                    setManualTemp(e.target.value);
+                    if (manualError) setManualError(null);
+                  }}
+                  placeholder="e.g. 28"
+                  className="w-full rounded-2xl border border-gray-300 bg-[#F8FAF9] px-4 py-3.5 text-lg font-mono tabular-nums text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/30"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="simple-manual-hum"
+                  className="block text-sm font-semibold text-[#0B2B18] mb-1.5"
+                >
+                  Humidity (%)
+                </label>
+                <input
+                  id="simple-manual-hum"
+                  type="number"
+                  inputMode="decimal"
+                  step="1"
+                  required
+                  value={manualHum}
+                  onChange={(e) => {
+                    setManualHum(e.target.value);
+                    if (manualError) setManualError(null);
+                  }}
+                  placeholder="e.g. 62"
+                  className="w-full rounded-2xl border border-gray-300 bg-[#F8FAF9] px-4 py-3.5 text-lg font-mono tabular-nums text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/30"
+                />
+              </div>
+            </div>
+
+            {manualError && (
+              <p
+                role="alert"
+                className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700"
+              >
+                {manualError}
+              </p>
+            )}
+
+            {manualConfirmation && (
+              <p
+                role="status"
+                aria-live="polite"
+                className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm font-medium text-[#14532D]"
+              >
+                Saved! You can check Home now.
+              </p>
+            )}
+
+            <button
+              type="submit"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-full bg-[#14532D] hover:bg-[#0B2B18] text-white px-7 py-3.5 text-sm font-bold cursor-pointer min-h-[50px] transition-colors"
+            >
+              <Thermometer className="w-4 h-4" />
+              <span>Save Temperature</span>
+            </button>
+          </form>
+        </section>
+
+        <section className="rounded-3xl border border-gray-200 bg-white p-5 sm:p-6 shadow-[0_2px_12px_rgba(11,43,24,0.03)] space-y-3">
+          <h3 className="font-display text-base font-bold text-[#0B2B18]">Recent Checks</h3>
+          {simpleHistory.length === 0 ? (
+            <p className="text-sm text-gray-500 py-4 text-center">
+              No readings saved yet. Type the heat and humidity above to save your first check.
+            </p>
+          ) : (
+            <div className="divide-y divide-gray-100">
+              {simpleHistory.map((r) => {
+                const invalid = isReadingInvalidOrFault(r);
+                return (
+                  <div key={r.id} className="py-3 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="font-mono text-sm font-semibold text-[#0B2B18] tabular-nums">
+                        {invalid
+                          ? 'Check Thermometer'
+                          : `${r.temperature!.toFixed(1)}°C · ${r.humidity!.toFixed(0)}%`}
+                      </p>
+                      <p className="text-xs text-gray-500 mt-0.5 tabular-nums">
+                        {formatDateTime(r.timestamp)}
+                      </p>
+                    </div>
+                    <span className="inline-flex items-center rounded-full border border-gray-200 bg-[#F8FAF9] px-2.5 py-0.5 text-[10px] font-mono font-semibold text-gray-600 whitespace-nowrap">
+                      {plainSourceLabel(r.source)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
+      {viewMode === 'simple' && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-gray-200 bg-white px-4 py-3">
+          <p className="text-xs font-semibold text-[#0B2B18]">
+            Demo Controls — sliders, test faults &amp; hardware tools
+          </p>
+          <button
+            type="button"
+            onClick={() => setSimpleTab('manual')}
+            className="rounded-full bg-[#EDF7F0] border border-emerald-200 px-3.5 py-1.5 text-xs font-semibold text-[#14532D] hover:bg-emerald-100 cursor-pointer"
+          >
+            Back to Save Temperature
+          </button>
+        </div>
+      )}
       {/* Transparency Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-1 border-b border-slate-200/80">
         <div>

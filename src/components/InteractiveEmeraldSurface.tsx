@@ -172,7 +172,7 @@ export const TiltCard: React.FC<TiltCardProps> = ({
       ref={ref}
       onPointerMove={handleMove}
       onPointerLeave={handleLeave}
-      className={`transition-[transform,border-color,box-shadow] duration-200 ease-out will-change-transform ${className}`}
+      className={`transition-[transform,border-color,box-shadow] duration-300 ease-in-out will-change-transform ${className}`}
     >
       {children}
     </div>

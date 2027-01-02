@@ -277,3 +277,135 @@ export async function signInWithSharedDemoAccount(): Promise<{
     return null;
   }
 }
+
+export const PASSWORD_RESET_NEUTRAL_MESSAGE =
+  'If an account exists for that email, a password reset link is on its way. Check your inbox and spam folder.';
+
+export interface PasswordResetErrorInfo {
+  message: string;
+  isRateLimit: boolean;
+}
+
+/**
+ * Checks whether the current URL hash or query string indicates a Supabase password recovery link.
+ */
+export function isRecoveryUrl(hash: string, search = ''): boolean {
+  const normalizedHash = String(hash || '').replace(/^#/, '');
+  const normalizedSearch = String(search || '').replace(/^\?/, '');
+
+  if (normalizedHash) {
+    const hashParams = new URLSearchParams(normalizedHash);
+    if (hashParams.get('type') === 'recovery') return true;
+  }
+  if (normalizedSearch) {
+    const searchParams = new URLSearchParams(normalizedSearch);
+    if (searchParams.get('type') === 'recovery') return true;
+  }
+  return false;
+}
+
+/**
+ * Validates the New Password / Confirm New Password pair for the Set New Password screen.
+ * Returns a human-readable error message, or null when valid.
+ */
+export function validateNewPasswordPair(password: string, confirmPassword: string): string | null {
+  if (!password) {
+    return 'Please enter a new password.';
+  }
+  if (password.length < 6) {
+    return 'New password must be at least 6 characters long.';
+  }
+  if (!confirmPassword) {
+    return 'Please confirm your new password.';
+  }
+  if (password !== confirmPassword) {
+    return 'Passwords do not match. Please re-enter both fields.';
+  }
+  return null;
+}
+
+/**
+ * Classifies Supabase password reset / update errors without leaking whether an email exists.
+ */
+export function classifyPasswordResetError(error: unknown): PasswordResetErrorInfo {
+  const obj = error && typeof error === 'object' ? (error as Record<string, unknown>) : {};
+  const status = typeof obj.status === 'number' ? obj.status : undefined;
+  const code = String(obj.code ?? '').toLowerCase();
+  const rawMessage =
+    error instanceof Error
+      ? error.message
+      : typeof obj.message === 'string'
+      ? obj.message
+      : '';
+  const lower = rawMessage.toLowerCase();
+
+  if (
+    status === 429 ||
+    code === 'over_email_send_rate_limit' ||
+    lower.includes('email rate limit') ||
+    lower.includes('over_email_send_rate_limit') ||
+    lower.includes('rate limit exceeded') ||
+    lower.includes('too many requests') ||
+    lower.includes('for security purposes')
+  ) {
+    return {
+      message: 'Too many reset emails requested recently. Please wait a few minutes and try again.',
+      isRateLimit: true,
+    };
+  }
+
+  if (code === 'same_password' || lower.includes('different from the old password')) {
+    return {
+      message: 'Please choose a new password that is different from your previous password.',
+      isRateLimit: false,
+    };
+  }
+
+  if (code === 'weak_password' || lower.includes('password should be at least')) {
+    return {
+      message: 'New password must be at least 6 characters long.',
+      isRateLimit: false,
+    };
+  }
+
+  return {
+    message: rawMessage || 'Unable to complete your password request right now. Please try again.',
+    isRateLimit: false,
+  };
+}
+
+/**
+ * Sends a Supabase password recovery email redirecting back to the current origin.
+ */
+export async function requestPasswordResetEmail(email: string, redirectTo?: string): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase is not configured in this environment.');
+  }
+  const targetRedirect =
+    redirectTo ?? (typeof window !== 'undefined' ? window.location.origin : undefined);
+  const { error } = await client.auth.resetPasswordForEmail(
+    email.trim().toLowerCase(),
+    targetRedirect ? { redirectTo: targetRedirect } : undefined
+  );
+  if (error) {
+    throw error;
+  }
+}
+
+/**
+ * Updates the password for the currently authenticated recovery session.
+ */
+export async function updatePasswordWithSupabase(
+  newPassword: string
+): Promise<{ user: SupabaseUser | null }> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase is not configured in this environment.');
+  }
+  const { data, error } = await client.auth.updateUser({ password: newPassword });
+  if (error) {
+    throw error;
+  }
+  return { user: data.user };
+}

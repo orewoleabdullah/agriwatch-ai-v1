@@ -190,7 +190,7 @@ export async function analyzeRealMediaFrames(params: {
   const startMs = Date.now();
 
   console.info(
-    `[AgriWatch Vision] POST /api/analyze-vision (farm="${farm.name}", frames=${extractedFrames.length})`
+    `[AgriWatch Vision] POST /api/analyze-vision (farm="${farm.name}", frames=${extractedFrames.length}, mime=${extractedFrames.map((f) => f.mimeType).join(',')})`
   );
 
   let res: Response;
@@ -363,6 +363,42 @@ export async function analyzeRealMediaFrames(params: {
     const non_poultry_detected = Boolean(matched.non_poultry_detected);
     const no_poultry_in_frame = Boolean(matched.no_poultry_in_frame);
 
+    const raw_boxed_count = Number.isFinite(Number(matched.raw_boxed_count))
+      ? Math.max(0, Math.round(Number(matched.raw_boxed_count)))
+      : no_poultry_in_frame
+      ? 0
+      : totalCount;
+    const parsedBounds = (estimated_total_range.match(/\d+/g) ?? []).map(Number).filter(Number.isFinite);
+    const estimated_min = Number.isFinite(Number(matched.estimated_min))
+      ? Math.max(0, Math.round(Number(matched.estimated_min)))
+      : parsedBounds.length > 0
+      ? Math.round(Math.min(...parsedBounds))
+      : totalCount;
+    const estimated_max = Number.isFinite(Number(matched.estimated_max))
+      ? Math.max(estimated_min, Math.round(Number(matched.estimated_max)))
+      : parsedBounds.length > 0
+      ? Math.round(Math.max(...parsedBounds))
+      : totalCount;
+    const vision_source =
+      typeof matched.vision_source === 'string' && matched.vision_source.trim()
+        ? matched.vision_source.trim()
+        : 'LIVE GEMINI';
+
+    const cluster_pass_active = Boolean(matched.cluster_pass_active);
+    const cluster_zones = Array.isArray(matched.cluster_zones)
+      ? (matched.cluster_zones.filter(
+          (z): z is 'left' | 'center' | 'right' => z === 'left' || z === 'center' || z === 'right'
+        ) as Array<'left' | 'center' | 'right'>)
+      : [];
+    const overlay_boxes_count = Number.isFinite(Number(matched.overlay_boxes_count))
+      ? Math.max(0, Math.round(Number(matched.overlay_boxes_count)))
+      : no_poultry_in_frame
+      ? 0
+      : detections.length;
+    const deduped_removed_count = Number.isFinite(Number(matched.deduped_removed_count))
+      ? Math.max(0, Math.round(Number(matched.deduped_removed_count)))
+      : 0;
+
     return {
       frameIndex: idx,
       timestampSec: srcFrame.timestampSec,
@@ -386,11 +422,19 @@ export async function analyzeRealMediaFrames(params: {
       occlusion_level: no_poultry_in_frame ? 'minimal' : occlusion_level,
       count_reliability: no_poultry_in_frame ? 'high' : count_reliability,
       estimated_total_range: no_poultry_in_frame ? '0' : estimated_total_range,
+      estimated_min: no_poultry_in_frame ? 0 : estimated_min,
+      estimated_max: no_poultry_in_frame ? 0 : estimated_max,
+      raw_boxed_count: no_poultry_in_frame ? 0 : raw_boxed_count,
+      vision_source,
       count_uncertainty_note: no_poultry_in_frame
         ? 'No chickens or poultry detected in frame.'
         : count_uncertainty_note,
       non_poultry_detected,
       no_poultry_in_frame,
+      cluster_pass_active: no_poultry_in_frame ? false : cluster_pass_active,
+      cluster_zones: no_poultry_in_frame ? [] : cluster_zones,
+      overlay_boxes_count,
+      deduped_removed_count,
     };
   });
 
@@ -422,9 +466,18 @@ export async function analyzeRealMediaFrames(params: {
     occlusion_level: aggregated.occlusion_level,
     count_reliability: aggregated.count_reliability,
     estimated_total_range: aggregated.estimated_total_range,
+    estimated_min: aggregated.primaryFrame.estimated_min ?? aggregated.total_detected_chickens,
+    estimated_max: aggregated.primaryFrame.estimated_max ?? aggregated.total_detected_chickens,
+    raw_boxed_count: aggregated.primaryFrame.raw_boxed_count ?? aggregated.total_detected_chickens,
+    vision_source: aggregated.primaryFrame.vision_source ?? 'LIVE GEMINI',
     count_uncertainty_note: aggregated.count_uncertainty_note,
     non_poultry_detected: aggregated.non_poultry_detected,
     no_poultry_in_frame: aggregated.no_poultry_in_frame,
+    cluster_pass_active: Boolean(aggregated.primaryFrame.cluster_pass_active),
+    cluster_zones: aggregated.primaryFrame.cluster_zones ?? [],
+    overlay_boxes_count:
+      aggregated.primaryFrame.overlay_boxes_count ?? aggregated.primaryFrame.detections.length,
+    deduped_removed_count: aggregated.primaryFrame.deduped_removed_count ?? 0,
     ...(imageQuality ? { imageQuality } : {}),
     source: 'gemini_vision',
     analysisStatus: 'success',

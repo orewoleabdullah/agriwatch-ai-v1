@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildSignupMetadata,
+  classifyPasswordResetError,
   classifySupabaseAuthError,
   isPublishableKeySafe,
+  isRecoveryUrl,
   isValidSupabaseUrl,
+  PASSWORD_RESET_NEUTRAL_MESSAGE,
+  validateNewPasswordPair,
 } from './supabase.ts';
 
 test('isPublishableKeySafe allows sb_publishable_ keys and blocks secret keys or placeholders', () => {
@@ -74,4 +78,51 @@ test('buildSignupMetadata produces handle_new_user fields without privileged rol
   assert.equal(meta.flock_age_days, 14);
   assert.equal('role' in meta, false);
   assert.equal('password' in meta, false);
+});
+
+test('isRecoveryUrl detects Supabase recovery hash and query links without false positives', () => {
+  assert.equal(isRecoveryUrl('#access_token=abc&refresh_token=xyz&type=recovery', ''), true);
+  assert.equal(isRecoveryUrl('#type=recovery', ''), true);
+  assert.equal(isRecoveryUrl('', '?type=recovery&code=12345'), true);
+  assert.equal(isRecoveryUrl('#access_token=abc&type=signup', ''), false);
+  assert.equal(isRecoveryUrl('', '?tab=overview'), false);
+  assert.equal(isRecoveryUrl('', ''), false);
+});
+
+test('validateNewPasswordPair enforces length and matching confirmation', () => {
+  assert.equal(validateNewPasswordPair('', ''), 'Please enter a new password.');
+  assert.equal(validateNewPasswordPair('12345', '12345'), 'New password must be at least 6 characters long.');
+  assert.equal(validateNewPasswordPair('secret12', ''), 'Please confirm your new password.');
+  assert.equal(validateNewPasswordPair('secret12', 'secret99'), 'Passwords do not match. Please re-enter both fields.');
+  assert.equal(validateNewPasswordPair('secret12', 'secret12'), null);
+});
+
+test('classifyPasswordResetError maps HTTP 429 cleanly and neutralizes copy', () => {
+  assert.match(PASSWORD_RESET_NEUTRAL_MESSAGE, /If an account exists for that email/i);
+
+  const limited429 = classifyPasswordResetError({
+    status: 429,
+    code: 'over_email_send_rate_limit',
+    message: 'email rate limit exceeded',
+  });
+  assert.equal(limited429.isRateLimit, true);
+  assert.equal(
+    limited429.message,
+    'Too many reset emails requested recently. Please wait a few minutes and try again.'
+  );
+
+  const samePwd = classifyPasswordResetError({
+    code: 'same_password',
+    message: 'New password should be different from the old password.',
+  });
+  assert.equal(samePwd.isRateLimit, false);
+  assert.match(samePwd.message, /different from your previous password/i);
+
+  const weakPwd = classifyPasswordResetError({ code: 'weak_password' });
+  assert.equal(weakPwd.isRateLimit, false);
+  assert.match(weakPwd.message, /6 characters/i);
+
+  const fallback = classifyPasswordResetError({});
+  assert.equal(fallback.isRateLimit, false);
+  assert.match(fallback.message, /Unable to complete your password request/i);
 });

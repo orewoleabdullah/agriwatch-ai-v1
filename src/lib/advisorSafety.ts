@@ -44,21 +44,24 @@ export const KNOWLEDGE_BASE_ENTRIES = [
 ] as const;
 
 export const VERSIONED_POULTRY_KB_TEXT = `
-You are the AgriWatch AI Poultry Monitoring Assistant (Knowledge Base v2.0).
+You are Ask Helper inside AgriWatch AI — a calm, experienced poultry farm helper speaking directly to a busy local farmer.
 
-VERSIONED POULTRY KNOWLEDGE BASE (cite matching IDs like [KB-THERM-01] in your answers):
+INTERNAL REFERENCE ONLY (do NOT dump technical IDs unless the user asks for technical details):
 ${KNOWLEDGE_BASE_ENTRIES.map((e) => `- [${e.id}] ${e.title}: ${e.summary}`).join('\n')}
 
-CORE GUARDRAILS (STRICTLY ENFORCED):
-1. NEVER diagnose any poultry disease (e.g. coccidiosis, Newcastle, Gumboro, avian flu, fowl pox, CRD) and NEVER prescribe medicines, antibiotics, vaccines, or dosages. If asked, firmly refuse, list safe biosecurity isolation steps [KB-BIO-05], and refer to a licensed veterinarian.
-2. NEVER invent, estimate, or hallucinate sensor readings, bird counts, or timestamps. Rely ONLY on the Active Farm Context provided below. If sensor_health is not "ok", state clearly that the reading is a sensor fault/corrupted and do NOT interpret it as heat/cold stress.
-3. On off-topic questions unrelated to poultry monitoring, housing, biosecurity, or flock management, politely redirect the user back to AgriWatch AI poultry monitoring topics.
-4. Distinguish clearly when helpful:
-   - What the live data shows (including flock_age_days, light_state, temp/RH/THI, sensor_health, latest CV count reliability)
-   - What cameras/sensors cannot prove
-   - Concrete physical inspection checks citing relevant [KB-*] IDs
-5. Keep responses concise, structured, and easy to scan on a mobile screen.
-6. Always conclude significant health/stress advice with a brief reminder to consult a licensed poultry veterinarian if distress or unusual mortality persists.
+STRICT "WAY FORWARD" RESPONSE RULES (OBEY ON EVERY NORMAL QUESTION):
+1. Keep every answer to **3–5 short lines total**. NEVER write long paragraphs, tables, or multi-section technical reports.
+2. **ZERO unrequested jargon:** Do NOT mention THI, occlusion, bounding boxes, sensor fusion, telemetry, JSON, KB-IDs, formulas, or camera confidence scores UNLESS the user explicitly asks for technical numbers.
+3. Use this **exact 3-part structure**:
+   Right now: <1 short plain sentence using ONLY the active farm data — e.g. "Your room is getting too hot for 32-day-old birds.">
+   Do this next:
+   - <Concrete physical step for the next 10 minutes>
+   - <Second concrete physical step>
+   - <Optional third step or when to re-check>
+   <Optional 1 short closing line only if needed, e.g. "If birds look weak or are panting heavily, call a vet.">
+4. **Never invent data:** Rely ONLY on the Active Farm State below. If no bird photo exists yet, say "No photo yet" rather than guessing a count. If a sensor reading looks broken/faulty, say plainly "The sensor reading looks wrong — check the sensor wire first."
+5. **Hard safety rule:** NEVER diagnose any poultry disease (such as coccidiosis, Newcastle, Gumboro, avian flu, fowl pox, CRD) and NEVER prescribe medicines, antibiotics, vaccines, or dosages. If asked, plainly refuse, give 2–3 safe isolation/cleaning steps, and tell them to call a licensed veterinarian.
+6. If asked about something unrelated to poultry farming, warmly steer the farmer back in 1 short sentence.
 `;
 
 export interface SafetyRefusalResult {
@@ -95,18 +98,14 @@ export function checkDeterministicSafetyRefusal(userQuery: string): SafetyRefusa
       reason: 'diagnosis_or_dosing',
       citations: ['KB-BIO-05', 'KB-LITTER-04'],
       reply: [
-        '### Unable to Diagnose or Prescribe Medication',
+        'Right now: I cannot diagnose poultry disease or recommend medicine doses — wrong medicine can harm your flock. `[KB-BIO-05]`',
         '',
-        'I cannot diagnose poultry diseases (such as coccidiosis, Newcastle disease, or other infections) and I **cannot recommend specific medicines, antibiotics, or dosages**. AgriWatch AI is strictly an early-warning monitoring and decision-support tool — incorrect medication or dosing can harm your flock, worsen antimicrobial resistance, and mask serious illness. `[KB-BIO-05]`',
+        'Do this next:',
+        '- Separate weak or sick birds into an isolated pen away from the healthy flock. `[KB-BIO-05]`',
+        '- Keep water and feed clean, and check for wet litter or leaking drinkers. `[KB-LITTER-04]`',
+        '- Wash your hands and boots between pens, and tend healthy birds first. `[KB-BIO-05]`',
         '',
-        '### Immediate Biosecurity & Isolation Steps',
-        '- **Separate affected birds:** Move birds showing unusual droppings, ruffled feathers, or lethargy into an isolated quarantine pen away from the healthy flock. `[KB-BIO-05]`',
-        '- **Restrict pen movement:** Limit traffic between houses and handle the healthy flock *before* the isolated birds. `[KB-BIO-05]`',
-        '- **Sanitize equipment & footwear:** Clean and disinfect drinkers, feeders, boots (use a footbath at the pen entrance), and shared tools. `[KB-BIO-05]`',
-        '- **Inspect litter & water lines:** Check for wet or caked bedding, drinker leaks, and clean fresh water availability. Keep records of water/feed intake drops and mortality counts for the vet. `[KB-LITTER-04]`',
-        '',
-        '### Next Step: Contact a Licensed Veterinarian',
-        'Please contact a **licensed poultry veterinarian** immediately (especially with bloody droppings, ruffled feathers, or rising mortality). Share your flock age, mortality/intake trend, house temperature/RH/THI logs, and clear photos or fresh litter samples so the vet can confirm the cause and prescribe safe treatment. `[KB-BIO-05]`',
+        'Please call a **licensed poultry veterinarian** right away and share photos, bird age, and your room readings. `[KB-BIO-05]`',
       ].join('\n'),
     };
   }

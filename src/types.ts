@@ -97,6 +97,7 @@ export interface DroppingCheck {
 export type StreamSourceKind = 'video_loop' | 'webcam' | 'image_upload';
 
 export interface UploadedMediaMeta {
+  mediaId?: string;
   name: string;
   sizeBytes: number;
   mimeType: string;
@@ -212,9 +213,17 @@ export interface AnalyzedFrame {
   occlusion_level?: OcclusionLevel;
   count_reliability?: CountReliability;
   estimated_total_range?: string;
+  estimated_min?: number;
+  estimated_max?: number;
+  raw_boxed_count?: number;
+  vision_source?: string;
   count_uncertainty_note?: string;
   non_poultry_detected?: boolean;
   no_poultry_in_frame?: boolean;
+  cluster_pass_active?: boolean;
+  cluster_zones?: Array<'left' | 'center' | 'right'>;
+  overlay_boxes_count?: number;
+  deduped_removed_count?: number;
 }
 
 export interface VisionAnalysis {
@@ -223,6 +232,8 @@ export interface VisionAnalysis {
   userId: string;
   cameraId?: string;
   captureMode?: 'live_cctv_snapshot' | 'manual_inspect' | 'uploaded_media';
+  mediaId?: string;
+  mediaName?: string;
   label: string;
   imageSrc: string;
   imagePath?: string;
@@ -253,9 +264,17 @@ export interface VisionAnalysis {
   occlusion_level?: OcclusionLevel;
   count_reliability?: CountReliability;
   estimated_total_range?: string;
+  estimated_min?: number;
+  estimated_max?: number;
+  raw_boxed_count?: number;
+  vision_source?: string;
   count_uncertainty_note?: string;
   non_poultry_detected?: boolean;
   no_poultry_in_frame?: boolean;
+  cluster_pass_active?: boolean;
+  cluster_zones?: Array<'left' | 'center' | 'right'>;
+  overlay_boxes_count?: number;
+  deduped_removed_count?: number;
   imageQuality?: ImageQualityMetrics;
 }
 

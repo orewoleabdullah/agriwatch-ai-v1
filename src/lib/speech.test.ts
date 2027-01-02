@@ -6,8 +6,11 @@ import {
   formatSpeechRecognitionError,
   mergeSpeechTranscript,
   MIC_PERMISSION_DENIED_MESSAGE,
+  NIGERIAN_ENGLISH_VOICE_STYLE,
   NO_SPEECH_MESSAGE,
   pickPreferredEnglishVoice,
+  sanitizeTextForTts,
+  shouldFallbackToBrowserSpeech,
   stripMarkdownForSpeech,
   UNSUPPORTED_SPEECH_MESSAGE,
 } from './speech.ts';
@@ -79,3 +82,20 @@ test('COMING_SOON_LANGUAGES and toast formatting cover Pidgin, Yoruba, and Hausa
     'Pidgin support is coming soon—continuing in English for now.'
   );
 });
+
+test('NIGERIAN_ENGLISH_VOICE_STYLE and sanitizeTextForTts keep speech natural and sentence-bounded', () => {
+  assert.match(NIGERIAN_ENGLISH_VOICE_STYLE, /Nigerian English/i);
+  assert.match(NIGERIAN_ENGLISH_VOICE_STYLE, /syllable-timed/i);
+
+  const longText = '**Open curtains now.** Give birds fresh cool water. Check the fan belt carefully. Watch birds closely.';
+  const cleaned = sanitizeTextForTts(longText, 60);
+  assert.doesNotMatch(cleaned, /\*\*/);
+  assert.ok(cleaned.length <= 60);
+  assert.match(cleaned, /\.$/);
+
+  assert.equal(shouldFallbackToBrowserSpeech(0), true);
+  assert.equal(shouldFallbackToBrowserSpeech(503), true);
+  assert.equal(shouldFallbackToBrowserSpeech(429), true);
+  assert.equal(shouldFallbackToBrowserSpeech(400), false);
+});
+

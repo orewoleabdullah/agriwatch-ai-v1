@@ -15,7 +15,18 @@ import {
   parseRetryDelayMs,
   selectAvailableModels,
 } from './src/lib/rateLimit.ts';
-import { parseVisionInteractionJson, VisionLruCache } from './src/lib/visionCache.ts';
+import {
+  deduplicateDetectionsByIoU,
+  detectTightClusterZones,
+  groundVisionFrameCount,
+  mergeClusterPassDetections,
+  parseVisionInteractionJson,
+  resolveAllowedImageMime,
+} from './src/lib/visionCache.ts';
+import {
+  NIGERIAN_ENGLISH_VOICE_STYLE,
+  sanitizeTextForTts,
+} from './src/lib/speech.ts';
 import {
   checkDeterministicSafetyRefusal,
   extractKbCitations,
@@ -45,7 +56,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 const modelCooldownUntil = new Map<string, number>();
-const visionCache = new VisionLruCache<Record<string, unknown>>(30);
+// Zero in-memory vision caching: every uploaded image/frame always calls Gemini Vision fresh.
 const whatsappCooldown = new WhatsAppCooldownTracker();
 
 const CHAT_FAST_MODEL_CHAIN = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
@@ -149,9 +160,7 @@ async function runInteractionWithFallback(
   throw new ApiError(formatRateLimitMessage(lastRateLimitMsg), 429, 'RATE_LIMITED');
 }
 
-function hashVisionPayload(mimeType: string, cleanBase64: string): string {
-  return crypto.createHash('sha256').update(mimeType).update(':').update(cleanBase64).digest('hex');
-}
+
 
 async function runStreamingChatWithFallback(
   ai: GoogleGenAI,
@@ -237,6 +246,25 @@ function getGeminiClient(): GoogleGenAI | null {
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
+}
+
+// Audio transcription and TTS require v1beta (SDK 3.0+ defaults to v1).
+let cachedAudioAi: GoogleGenAI | null = null;
+let cachedAudioAiKey = '';
+function getGeminiAudioClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY' || apiKey.trim().length < 10) {
+    return null;
+  }
+  if (!cachedAudioAi || cachedAudioAiKey !== apiKey) {
+    cachedAudioAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    cachedAudioAiKey = apiKey;
+  }
+  return cachedAudioAi;
 }
 
 function getSupabaseAdminClient(): SupabaseClient | null {
@@ -410,67 +438,122 @@ async function startServer() {
     }
   });
 
-  const CCTV_VISION_PROMPT = `You are AgriWatch AI, a continuous poultry-house CCTV computer vision analyzer.
-Analyze the provided poultry house frame objectively using a systematic full-frame sweep.
+  const CCTV_VISION_PROMPT = `You are AgriWatch AI, an objective poultry computer vision analyzer.
+Analyze the provided image (indoor pen OR outdoor yard/free-range photo) accurately without skipping huddled birds or inflating the count.
+
+CRITICAL COUNTING & CLUSTER SEPARATION RULES:
+- Scan the image systematically by zone: **Left** (x 0-333), **Center** (x 334-666), **Right** (x 667-1000), including along walls, feeders, and drinkers.
+- When birds are huddled or overlapping in a tight cluster, count **each distinct bird separately** by looking for individual heads, beaks, combs, tails, and rounded backs — do **NOT** collapse a cluster of 2–4 birds into a single bounding box.
+- Only draw boxes around actual visible poultry birds (chickens/roosters/hens). Exclude feeders, waterers, shadows, feathers, rocks, leaves, dogs, cats, or humans.
+- Do NOT estimate unseen birds in a hypothetical barn and do NOT inflate the count.
 
 Tasks:
-1. 2-Pass Depth & Zone Sweep (LEFT / CENTER / RIGHT Thirds):
-   - Mentally divide the image into 3 vertical thirds: "left" (x: 0-333), "center" (x: 334-666), and "right" (x: 667-1000).
-   - Perform BOTH depth passes BEFORE outputting "zone_counts" and "estimated_total_range":
-     a) Pass 1 — Background / Distant sweep: Explicitly scan the TOP third and far edges of the frame for smaller, distant chickens (even small head, comb, or body silhouettes near the horizon, fence, or coop wall). Do NOT skip birds just because they are small or far away.
-     b) Pass 2 — Foreground & Occluded sweep: Count chickens standing behind other birds whenever a head, red comb, beak, neck, or distinct body/tail profile is visible. Anchor crowded groups on DISTINCT heads/combs first, then add distinct headless bodies whose heads are turned away.
-   - NEVER double-count the same bird (never count an overlapping wing, feather patch, or tail segment that belongs to an already-counted head/comb).
-   - Do NOT count shadows, feeders/drinkers, empty litter, tiny unidentifiable edge slivers bordering letterbox bars, or non-poultry animals (like dogs, cats, or humans).
-   - Combine BOTH passes for each vertical third and output those three subtotals in "zone_counts": { "left": N, "center": N, "right": N } representing EVERY visible, distant, and partially occluded chicken (NOT only the capped bounding boxes).
-   - Add those three subtotals together (left + center + right) to compute a realistic, TIGHT "estimated_total_range" centered on that sum (at most a +/-4 to +/-5 bird spread, NEVER a wildly inflated guess).
-2. Crowding, Distance & Occlusion Handling (15-Box JSON Cap for Rendering Only): Draw a 2D bounding box in [ymin, xmin, ymax, xmax] format (normalized 0-1000, top-left origin) for AT MOST 15 representative chicken bounding boxes — intentionally mixing foreground, background/distant, AND partially occluded examples across the left, center, and right zones (anchor each box on the visible head/comb/body profile of that bird). Never box the same bird twice. Do NOT output more than 15 detection entries so the JSON stays compact and never truncates.
-3. Dense, Distant, or Heavily Occluded Flocks (>15 Birds Visible): When more than 15 chickens are visible, keep "detections" capped at 15 representative boxes (mixing foreground, background, AND partially occluded birds across all 3 zones) for rendering only, while computing "zone_counts" and a tight "estimated_total_range" (spread <= +/-5 birds) across BOTH depth passes in the Left, Center, and Right thirds. Set "flock_density" to "very_dense" (or "high" if moderately crowded). Whenever overlapping hides significant portions of birds, set "occlusion_level" to "heavy" and "count_reliability" to "low". If distant birds are very small or blurred, reflect that honestly in "count_reliability" ("medium" or "low") and note it in "count_uncertainty_note" (along with noting that fully hidden birds cannot be counted from a single 2D angle, and the 15-box cap when triggered).
-4. Exclude Non-Poultry Animals & Adversarial Frames: Explicitly ignore dogs, cats, humans, rodents, or other livestock — never label them as chickens and never include them in chicken_count, zone_counts, estimated_total_range, or detections. Set "non_poultry_detected" to true if another non-poultry animal/person is present in the frame and excluded. If NO chickens/poultry appear anywhere in the frame (e.g., empty room, dogs only, humans only, or unrelated object), set "no_poultry_in_frame" to true, "chicken_count" to 0, "detections" to [], "zone_counts" to {"left":0,"center":0,"right":0}, "distribution" to {"left":0,"center":0,"right":0}, "estimated_total_range" to "0", and "observable_indicators" to ["No poultry detected in frame."]. Otherwise set "no_poultry_in_frame" to false.
-5. Horizontal Zone Mapping: Assign each detected chicken box to a horizontal zone based on its box center X coordinate: "left" (0-333), "center" (334-666), or "right" (667-1000). Set "distribution" equal to "zone_counts" so Zone A/B/C reflects the full estimated flock distribution across both depth passes.
-6. Separate Confidence from Count Completeness:
-   - "average_confidence": accuracy of ONLY the bounding boxes you actually drew (0.0 to 1.0). Do NOT treat high box confidence as proof that every bird in the flock was counted.
-   - "flock_density": "low" | "moderate" | "high" | "very_dense".
-   - "occlusion_level": "minimal" | "moderate" | "heavy". Set "heavy" whenever overlapping hides significant portions of birds behind other birds or equipment.
-   - "count_reliability": "high" ONLY when birds are clearly separated, sharp, and <=15 birds are all boxed; "medium" when some overlap, edge cropping, or small/blurred distant birds exist; "low" whenever overlapping hides significant portions of birds ("occlusion_level": "heavy"), dense crowding, heavy background blur, or >15 visible birds trigger the 15-box cap.
-   - "estimated_total_range": an exact string like "6" when every bird is clearly visible (<=15), OR a tight honest range combining both depth passes derived from zone_counts sum with at most +/-5 spread (e.g., "28-34" when the sum is 31).
-   - "count_uncertainty_note": one brief factual sentence noting any overlap, small/blurred distant birds, edge cropping, the 15-box cap (if triggered), and explicitly stating that fully hidden birds cannot be counted from a single 2D angle whenever occlusion is moderate or heavy.
-7. Behavior, Litter & Concise Observations: Assess dominant flock behavior pattern (huddling/tight clustering, corner crowding, heat spread/panting, reduced activity, or normal dispersed) and inspect visible litter/floor ONLY if lighting and angle allow. Keep "observable_indicators" concise (maximum 3 short factual sentences).
+1. Exact Box-First Counting:
+   - Draw ONE tight 2D bounding box in [ymin, xmin, ymax, xmax] format (normalized 0-1000, top-left origin) around each distinct visible chicken (capped at 15 representative boxes in this first pass ONLY if strictly more than 15 distinct birds are visibly present).
+   - Never collapse 2–4 touching birds into one wide box. Draw separate tight overlapping boxes around each visible individual head/body.
+   - Never box the same single bird twice. Set "non_poultry_detected" to true if dogs, cats, humans, or other non-poultry animals are present and excluded.
+   - Set "chicken_count" equal to the exact number of chicken bounding boxes you drew in "detections".
+2. Clear / Uncrowded Scenes vs. Clustered / Crowded Scenes:
+   - If <=15 birds are visible and clearly separated in open space (such as outdoor yard photos or sparse pens):
+     * Set "occlusion_level" to "minimal".
+     * Set "count_reliability" to "high".
+     * Set "flock_density" to "low" (or "moderate" if spread across the whole frame).
+     * Set "zone_counts" to the exact count of your drawn chicken bounding boxes in left/center/right so (left + center + right === chicken_count).
+     * Set "estimated_total_range" to the exact integer string equal to "chicken_count" (for example, "6" when there are 6 chickens — NEVER output a range on a clear uncrowded photo).
+   - If birds are huddled, tightly clustered, or overlapping so that bodies touch or partially obscure one another (or >15 distinct visible birds trigger the 15-box cap):
+     * Set "occlusion_level" to "moderate" (touching/overlapping clusters) or "heavy" (substantial overlap hiding birds).
+     * Set "count_reliability" to "medium" or "low".
+     * Set "huddling_detected" to true when >=3 birds press tightly together.
+     * Count distinct additional visible heads/combs in "zone_counts" without guessing hidden unseen birds, and keep "estimated_total_range" tightly grounded in what is actually visible (e.g., "14-17" — never multiply a small visible count into a much larger range).
+3. Empty / Non-Poultry Frames:
+   - If NO chickens/poultry appear anywhere in the frame, set "no_poultry_in_frame" to true, "chicken_count" to 0, "detections" to [], "zone_counts" to {"left":0,"center":0,"right":0}, "distribution" to {"left":0,"center":0,"right":0}, "estimated_total_range" to "0", "occlusion_level" to "minimal", "count_reliability" to "high", and "observable_indicators" to ["No poultry detected in frame."]. Otherwise set "no_poultry_in_frame" to false.
+4. Horizontal Zone Mapping: Assign each detected chicken box to "left" (0-333), "center" (334-666), or "right" (667-1000) based on its box center X coordinate, and set "distribution" equal to "zone_counts".
+5. Behavior, Litter & Concise Observations: Assess observable behavior pattern (normal_dispersed, huddling_cluster, corner_crowding, heat_spread_panting, reduced_activity, or mixed_unclear). Inspect litter/floor ONLY if lighting and angle allow; otherwise set "dropping_check.visibility" to "insufficient" and "anomaly_detected" to false. Keep "observable_indicators" to at most 3 short factual sentences.
 
 Strict Guardrails:
-- Report ONLY what is visually observable in this exact frame — include distant silhouettes in the top third/far edges and partially occluded birds with a visible head, comb, beak, neck, or distinct body/tail profile, but never hallucinate completely hidden birds behind solid bodies, walls, or equipment.
+- Never hallucinate unseen birds behind walls, fences, trees, or inside a hypothetical barn.
 - Do NOT diagnose any poultry disease or claim certainty about illness.
-- Never claim high count certainty on crowded, heavily occluded, distant/blurred, or >15-bird scenes.
-- If the floor/litter is too far, blurry, or obscured to judge droppings, set "dropping_check.visibility" to "insufficient" and "anomaly_detected" to false.`;
+- Report exact integers when birds are clearly visible.`;
+
+  const CLUSTER_PASS_SCHEMA = {
+    type: 'object',
+    properties: {
+      detections: {
+        type: 'array',
+        maxItems: 20,
+        description: 'Tight 2D bounding boxes around EACH individual poultry bird inside the target dense/clustered zone(s). Separate overlapping birds individually by head/beak/comb/back.',
+        items: {
+          type: 'object',
+          properties: {
+            label: { type: 'string', enum: ['chicken'] },
+            confidence: { type: 'number' },
+            zone: { type: 'string', enum: ['left', 'center', 'right'] },
+            box_2d: {
+              type: 'array',
+              items: { type: 'integer' },
+              description: '[ymin, xmin, ymax, xmax] normalized to 0-1000.',
+            },
+          },
+          required: ['label', 'confidence', 'zone', 'box_2d'],
+        },
+      },
+      cluster_note: {
+        type: 'string',
+        description: 'Brief factual note about separated birds in the tight cluster(s).',
+      },
+      estimated_total_range: {
+        type: 'string',
+        description: 'Tightly grounded total visible bird range for the WHOLE image (e.g., "14-17").',
+      },
+    },
+    required: ['detections', 'cluster_note'],
+  };
+
+  function buildClusterPassPrompt(zones: Array<'left' | 'center' | 'right'>): string {
+    const zoneDesc = zones.map((z) => {
+      if (z === 'left') return 'Left (x 0-333)';
+      if (z === 'center') return 'Center (x 334-666)';
+      return 'Right (x 667-1000)';
+    }).join(', ');
+    return `Second-pass cluster verification for AgriWatch AI.
+Focus ONLY on the densest / huddled zone(s): ${zoneDesc}.
+Look closely along walls, feeders, and drinkers inside those zone(s).
+Separate EVERY distinct visible chicken individually by locating heads, beaks, combs, tails, and rounded backs.
+Do NOT collapse 2-4 touching birds into a single bounding box.
+Exclude feeders, waterers, shadows, dogs, cats, and humans.
+Return ONE tight [ymin, xmin, ymax, xmax] (0-1000 normalized) bounding box per distinct visible chicken ONLY inside ${zoneDesc}.
+Also provide a brief factual cluster_note and a tightly grounded estimated_total_range for the whole frame (never wildly inflate).`;
+  }
 
   const CCTV_VISION_SCHEMA = {
     type: 'object',
     properties: {
       chicken_count: {
         type: 'integer',
-        description: 'Number of chickens individually boxed in detections.',
+        description: 'Exact integer count of distinct chicken bounding boxes returned in detections.',
       },
       average_confidence: {
         type: 'number',
-        description: 'Average detection confidence (0.0-1.0) for the drawn bounding boxes ONLY, not total count completeness.',
+        description: 'Average detection confidence (0.0-1.0) for the drawn bounding boxes ONLY.',
       },
       flock_density: {
         type: 'string',
         enum: ['low', 'moderate', 'high', 'very_dense'],
-        description: 'Visual density of chickens visible across foreground, midground, and background.',
+        description: 'Visual density of chickens actually visible in the frame.',
       },
       occlusion_level: {
         type: 'string',
         enum: ['minimal', 'moderate', 'heavy'],
-        description: 'Degree to which birds overlap, hide behind feeders/equipment, or are cropped by frame edges.',
+        description: 'Use minimal when birds are clearly separated in open space; moderate for some overlap; heavy ONLY when crowding substantially hides birds.',
       },
       count_reliability: {
         type: 'string',
         enum: ['high', 'medium', 'low'],
-        description: 'Reliability of the boxed count as a total count of visible chickens in the frame.',
+        description: 'High when birds are clearly visible and all boxed (<=15); medium with some overlap/blur; low ONLY with heavy crowding/occlusion or 15-box cap.',
       },
       zone_counts: {
         type: 'object',
-        description: 'Combined 2-pass tally (Background/Distant top third & far edges + Foreground/Occluded) counted separately in the left (0-333), center (334-666), and right (667-1000) thirds BEFORE computing estimated_total_range. Include distant silhouettes and partially occluded birds with a visible head, red comb, beak, neck, or distinct body/tail profile. Anchor crowded groups on distinct heads/combs first, then headless bodies; never double-count, and exclude non-poultry animals.',
+        description: 'Exact count per vertical third (left 0-333, center 334-666, right 667-1000). Must equal boxed counts when occlusion_level is minimal.',
         properties: {
           left: { type: 'integer' },
           center: { type: 'integer' },
@@ -480,11 +563,11 @@ Strict Guardrails:
       },
       estimated_total_range: {
         type: 'string',
-        description: 'Exact count string like "6" when <=15 clearly visible birds, OR a tight range combining both background/distant and foreground/occluded passes around (zone_counts.left + zone_counts.center + zone_counts.right) with at most +/-5 spread.',
+        description: 'Exact integer string equal to chicken_count (e.g., "6") when birds are clearly visible (<=15 and minimal occlusion). Only output a tight grounded range when heavy crowding/occlusion or >15-box cap actually occurs.',
       },
       count_uncertainty_note: {
         type: 'string',
-        description: 'Brief factual note explaining overlap, small/blurred distant birds, cropped edge birds, the 15-box cap, and that fully hidden birds cannot be counted from a single 2D angle when occlusion is moderate or heavy.',
+        description: 'Empty or brief factual note; mention overlap or 15-box cap only if actually present in the image.',
       },
       non_poultry_detected: {
         type: 'boolean',
@@ -640,25 +723,16 @@ Strict Guardrails:
       `[AgriWatch API] /api/analyze-vision request received (farm="${farmName || 'unknown'}", frames=${incomingFrames.length})`
     );
 
-    let cacheHits = 0;
     try {
       const resultFrames = await Promise.all(
         incomingFrames.map(async (frame, idx) => {
-          const cleanBase64 = String(frame.imageBase64 || '').replace(/^data:[^;]+;base64,/, '');
-          const safeMime =
-            typeof frame.mimeType === 'string' && frame.mimeType.startsWith('image/')
-              ? frame.mimeType
-              : 'image/jpeg';
-          const cacheKey = hashVisionPayload(safeMime, cleanBase64);
-          const cachedFrame = visionCache.get(cacheKey);
-          if (cachedFrame) {
-            cacheHits += 1;
-            return {
-              ...cachedFrame,
-              frame_index: Number.isFinite(Number(frame.frameIndex)) ? Number(frame.frameIndex) : idx,
-              cached: true,
-            };
-          }
+          const rawDataUrl = String(frame.imageBase64 || '');
+          const cleanBase64 = rawDataUrl.replace(/^data:[^;]+;base64,/, '');
+          const safeMime = resolveAllowedImageMime(frame.mimeType, rawDataUrl);
+          const approxBytes = Math.floor((cleanBase64.length * 3) / 4);
+          console.log(
+            `[AgriWatch API] /api/analyze-vision frame ${idx + 1}: mime=${safeMime}, bytes~${approxBytes} (cache=BYPASS)`
+          );
 
           // Place image part BEFORE the text prompt as specified
           const { interaction, modelUsed } = await runInteractionWithFallback(ai, (model) => ({
@@ -695,9 +769,125 @@ Strict Guardrails:
             },
             idx + 1
           );
-          if (Array.isArray(parsed.detections) && parsed.detections.length > 15) {
-            parsed.detections = parsed.detections.slice(0, 15);
+          const rawFirstDetections = Array.isArray(parsed.detections)
+            ? (parsed.detections.slice(0, 15) as Array<{
+                label?: unknown;
+                confidence?: unknown;
+                zone?: unknown;
+                box_2d?: unknown;
+              }>)
+            : [];
+          const dedupedFirst = deduplicateDetectionsByIoU(rawFirstDetections, 0.65);
+          let finalDetections = dedupedFirst.kept;
+          let dedupedRemovedCount = dedupedFirst.removedCount;
+          let clusterPassActive = false;
+          let clusterZones: Array<'left' | 'center' | 'right'> = [];
+          let refinedEstimatedRange: unknown = parsed.estimated_total_range;
+          let refinedUncertaintyNote = String(parsed.count_uncertainty_note ?? '').trim();
+
+          const noPoultryInFrame = Boolean(parsed.no_poultry_in_frame);
+          const firstOcclusion = String(parsed.occlusion_level ?? 'minimal');
+          const tightZones = noPoultryInFrame ? [] : detectTightClusterZones(finalDetections);
+          const needsClusterPass =
+            !noPoultryInFrame &&
+            finalDetections.filter((d) => String(d.label ?? 'chicken') !== 'dropping_anomaly').length >= 3 &&
+            (firstOcclusion === 'moderate' ||
+              firstOcclusion === 'heavy' ||
+              Boolean(parsed.huddling_detected) ||
+              tightZones.length > 0);
+
+          if (needsClusterPass) {
+            const countsByZone = { left: 0, center: 0, right: 0 };
+            for (const det of finalDetections) {
+              if (String(det.label ?? 'chicken') === 'dropping_anomaly') continue;
+              const z = det.zone === 'left' || det.zone === 'center' || det.zone === 'right' ? det.zone : 'center';
+              countsByZone[z] += 1;
+            }
+            const densestZone = (['left', 'center', 'right'] as const).reduce((best, z) =>
+              countsByZone[z] > countsByZone[best] ? z : best
+            );
+            clusterZones = tightZones.length > 0 ? tightZones : [densestZone];
+
+            try {
+              console.log(
+                `[AgriWatch API] /api/analyze-vision frame ${idx + 1}: running 2nd-pass cluster separation on zones=[${clusterZones.join(', ')}]`
+              );
+              const { interaction: pass2Interaction } = await runInteractionWithFallback(
+                ai,
+                (model) => ({
+                  model,
+                  input: [
+                    {
+                      type: 'image',
+                      mime_type: safeMime,
+                      data: cleanBase64,
+                    },
+                    {
+                      type: 'text',
+                      text: buildClusterPassPrompt(clusterZones),
+                    },
+                  ],
+                  response_format: {
+                    type: 'text',
+                    mime_type: 'application/json',
+                    schema: CLUSTER_PASS_SCHEMA,
+                  },
+                  generation_config: {
+                    thinking_level: model === 'gemini-4-hydrogen' ? 'low' : 'minimal',
+                    max_output_tokens: 4096,
+                  },
+                  store: false,
+                }),
+                GEMINI_MODEL_CHAIN,
+                16000
+              );
+              const pass2Parsed = parseVisionInteractionJson(
+                pass2Interaction as {
+                  status?: string;
+                  output_text?: string;
+                  candidates?: Array<{ finishReason?: string; finish_reason?: string }>;
+                  stop_reason?: string;
+                },
+                idx + 1
+              );
+              const pass2Dets = Array.isArray(pass2Parsed.detections)
+                ? (pass2Parsed.detections as Array<{
+                    label?: unknown;
+                    confidence?: unknown;
+                    zone?: unknown;
+                    box_2d?: unknown;
+                  }>)
+                : [];
+              if (pass2Dets.length > 0) {
+                const merged = mergeClusterPassDetections(
+                  finalDetections,
+                  pass2Dets,
+                  clusterZones,
+                  0.65,
+                  25
+                );
+                finalDetections = merged.detections;
+                dedupedRemovedCount += merged.removedCount;
+                clusterPassActive = true;
+                if (pass2Parsed.estimated_total_range && typeof pass2Parsed.estimated_total_range === 'string') {
+                  refinedEstimatedRange = pass2Parsed.estimated_total_range;
+                }
+                const clusterNote = String(pass2Parsed.cluster_note ?? '').trim();
+                if (clusterNote && !refinedUncertaintyNote.includes(clusterNote)) {
+                  refinedUncertaintyNote = refinedUncertaintyNote
+                    ? `${refinedUncertaintyNote} ${clusterNote}`
+                    : clusterNote;
+                }
+              }
+            } catch (pass2Err) {
+              console.warn(
+                `[AgriWatch API] /api/analyze-vision frame ${idx + 1}: 2nd-pass cluster refinement skipped (keeping 1st pass):`,
+                pass2Err instanceof Error ? pass2Err.message : String(pass2Err)
+              );
+            }
           }
+
+          parsed.detections = finalDetections;
           if (
             Array.isArray(parsed.observable_indicators) &&
             parsed.observable_indicators.length > 3
@@ -721,6 +911,22 @@ Strict Guardrails:
             visual_note: String(dropping.visual_note || '').trim(),
           };
 
+          const grounded = groundVisionFrameCount({
+            noPoultryInFrame,
+            detections: parsed.detections,
+            rawChickenCount: finalDetections.filter((d) => String(d.label ?? 'chicken') !== 'dropping_anomaly').length,
+            rawZoneCounts: parsed.zone_counts,
+            rawEstimatedRange: refinedEstimatedRange,
+            rawOcclusionLevel: parsed.occlusion_level,
+            rawFlockDensity: parsed.flock_density,
+            rawCountReliability: parsed.count_reliability,
+            rawUncertaintyNote: refinedUncertaintyNote,
+            clusterPassActive,
+          });
+          console.log(
+            `[AgriWatch API] /api/analyze-vision frame ${idx + 1} grounded: rawBoxes=${grounded.rawBoxedCount}, clusterPass=${clusterPassActive} (${clusterZones.join('/') || 'none'}), dedupRemoved=${dedupedRemovedCount}, modelRange="${String(refinedEstimatedRange ?? '')}" -> groundedRange="${grounded.estimatedTotalRange}" (occlusion=${grounded.occlusionLevel}, reliability=${grounded.countReliability})`
+          );
+
           const flockDensity =
             parsed.flock_density === 'low' ||
             parsed.flock_density === 'moderate' ||
@@ -728,77 +934,41 @@ Strict Guardrails:
             parsed.flock_density === 'very_dense'
               ? parsed.flock_density
               : 'moderate';
-          const occlusionLevel =
-            parsed.occlusion_level === 'minimal' ||
-            parsed.occlusion_level === 'moderate' ||
-            parsed.occlusion_level === 'heavy'
-              ? parsed.occlusion_level
-              : 'moderate';
-          const countReliability =
-            parsed.count_reliability === 'high' ||
-            parsed.count_reliability === 'medium' ||
-            parsed.count_reliability === 'low'
-              ? parsed.count_reliability
-              : occlusionLevel === 'heavy' || flockDensity === 'very_dense'
-              ? 'low'
-              : occlusionLevel === 'moderate' || flockDensity === 'high'
-              ? 'medium'
-              : 'high';
-
-          const rawZoneCounts = (parsed.zone_counts ?? {}) as {
-            left?: unknown;
-            center?: unknown;
-            right?: unknown;
-          };
-          const toNonNegInt = (v: unknown) => {
-            const n = Number(v);
-            return Number.isFinite(n) && n >= 0 ? Math.round(n) : 0;
-          };
-          const hasZoneCounts =
-            parsed.zone_counts &&
-            typeof parsed.zone_counts === 'object' &&
-            (Number.isFinite(Number(rawZoneCounts.left)) ||
-              Number.isFinite(Number(rawZoneCounts.center)) ||
-              Number.isFinite(Number(rawZoneCounts.right)));
-          const normalizedZoneCounts = hasZoneCounts
-            ? {
-                left: toNonNegInt(rawZoneCounts.left),
-                center: toNonNegInt(rawZoneCounts.center),
-                right: toNonNegInt(rawZoneCounts.right),
-              }
-            : undefined;
-
-          const noPoultryInFrame = Boolean(parsed.no_poultry_in_frame);
+          const overlayBoxesCount = noPoultryInFrame ? 0 : finalDetections.length;
           const normalizedRecord: Record<string, unknown> = {
             ...parsed,
+            chicken_count: grounded.chickenCount,
+            raw_boxed_count: grounded.rawBoxedCount,
+            estimated_min: grounded.estimatedMin,
+            estimated_max: grounded.estimatedMax,
+            cluster_pass_active: clusterPassActive,
+            cluster_zones: clusterPassActive ? clusterZones : [],
+            overlay_boxes_count: overlayBoxesCount,
+            deduped_removed_count: dedupedRemovedCount,
             ...(noPoultryInFrame
               ? {
-                  chicken_count: 0,
                   average_confidence: 0,
                   detections: [],
                   zone_counts: { left: 0, center: 0, right: 0 },
                   distribution: { left: 0, center: 0, right: 0 },
-                  estimated_total_range: '0',
                   huddling_detected: false,
                   observable_indicators: ['No poultry detected in frame.'],
                 }
-              : normalizedZoneCounts
-              ? { zone_counts: normalizedZoneCounts, distribution: normalizedZoneCounts }
-              : {}),
+              : {
+                  zone_counts: grounded.zoneCounts,
+                  distribution: grounded.zoneCounts,
+                }),
             flock_density: noPoultryInFrame ? 'low' : flockDensity,
-            occlusion_level: noPoultryInFrame ? 'minimal' : occlusionLevel,
-            count_reliability: noPoultryInFrame ? 'high' : countReliability,
-            estimated_total_range: noPoultryInFrame ? '0' : String(parsed.estimated_total_range ?? '').trim(),
-            count_uncertainty_note: noPoultryInFrame
-              ? 'No chickens or poultry were detected in this frame.'
-              : String(parsed.count_uncertainty_note ?? '').trim(),
+            occlusion_level: grounded.occlusionLevel,
+            count_reliability: grounded.countReliability,
+            estimated_total_range: grounded.estimatedTotalRange,
+            count_uncertainty_note: grounded.countUncertaintyNote,
             non_poultry_detected: Boolean(parsed.non_poultry_detected),
             no_poultry_in_frame: noPoultryInFrame,
             dropping_check: normalizedDropping,
             modelUsed,
+            vision_source: 'LIVE GEMINI',
           };
-
-          visionCache.set(cacheKey, normalizedRecord);
 
           return {
             frame_index: Number.isFinite(Number(frame.frameIndex)) ? Number(frame.frameIndex) : idx,
@@ -812,18 +982,17 @@ Strict Guardrails:
         throw new Error('Gemini Vision returned zero frame analysis records.');
       }
 
-      const allCached = cacheHits === resultFrames.length;
       const primaryModelUsed = String((resultFrames[0] as { modelUsed?: unknown }).modelUsed ?? GEMINI_MODEL_CHAIN[0]);
-      res.setHeader('X-Vision-Cache', allCached ? 'HIT' : 'MISS');
+      res.setHeader('X-Vision-Cache', 'BYPASS');
       console.log(
-        `[AgriWatch API] /api/analyze-vision -> 200 OK (model="${primaryModelUsed}", cache=${allCached ? 'HIT' : `MISS(${cacheHits}/${resultFrames.length})`}, cacheSize=${visionCache.size}, ${Date.now() - reqStart}ms)`
+        `[AgriWatch API] /api/analyze-vision -> 200 OK (model="${primaryModelUsed}", cache=BYPASS, ${Date.now() - reqStart}ms)`
       );
       res.json({
         ...resultFrames[0],
         frames: resultFrames,
         source: 'gemini_vision',
         modelUsed: primaryModelUsed,
-        cached: allCached,
+        cached: false,
       });
     } catch (error) {
       const info = extractUpstreamError(error, 'Vision analysis request failed.');
@@ -1608,6 +1777,112 @@ Strict Guardrails:
     }
   });
 
+  /**
+   * Natural Nigerian English Text-to-Speech endpoint using Gemini 3.8 Flash TTS (v1beta).
+   * Style instructions live exclusively in speech_metadata.style so directions are never read aloud.
+   */
+  const TTS_MODEL_CHAIN = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
+  app.post('/api/advisor/speak', async (req, res) => {
+    const reqStart = Date.now();
+    const audioAi = getGeminiAudioClient();
+    if (!audioAi) {
+      res.status(503).json({
+        status: 503,
+        code: 'API_KEY_MISSING',
+        error: 'Gemini API key is not configured on the server. Using browser voice fallback.',
+      });
+      return;
+    }
+
+    const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+    const cleanText = sanitizeTextForTts(rawText, 2200);
+    if (!cleanText) {
+      res.status(400).json({
+        status: 400,
+        code: 'EMPTY_TEXT',
+        error: 'Provide non-empty text to synthesize.',
+      });
+      return;
+    }
+
+    const preferredFast = req.body?.fast === true;
+    const orderedModels = preferredFast
+      ? (['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const)
+      : TTS_MODEL_CHAIN;
+
+    let lastErr: unknown = null;
+    for (const model of orderedModels) {
+      const localeAttempts: Array<string | undefined> = ['en-NG', 'en-GB', undefined];
+      for (const language of localeAttempts) {
+        try {
+          const speechEntry: Record<string, string> = { voice: 'Kore' };
+          if (language) speechEntry.language = language;
+
+          const interaction = await withTimeout(
+            audioAi.interactions.create({
+              model,
+              input: [
+                {
+                  type: 'text',
+                  text: cleanText,
+                  annotations: [
+                    {
+                      type: 'speech_metadata',
+                      style: NIGERIAN_ENGLISH_VOICE_STYLE,
+                    },
+                  ],
+                },
+              ],
+              response_format: { type: 'audio' },
+              generation_config: {
+                speech_config: [speechEntry],
+              },
+              store: false,
+            } as Parameters<typeof audioAi.interactions.create>[0]),
+            25000,
+            `TTS (${model})`
+          );
+
+          const audioOut = (interaction as { output_audio?: { data?: string; mime_type?: string } }).output_audio;
+          if (!audioOut?.data) {
+            throw new ApiError(`Model "${model}" returned empty audio output.`, 502, 'EMPTY_AUDIO');
+          }
+
+          const wavBuffer = Buffer.from(audioOut.data, 'base64');
+          const mimeType = audioOut.mime_type || 'audio/wav';
+          res.setHeader('Content-Type', mimeType);
+          res.setHeader('Content-Length', String(wavBuffer.length));
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-TTS-Model', model);
+          res.setHeader('X-TTS-Accent', language || 'style-en-NG');
+          console.log(
+            `[AgriWatch TTS] POST /api/advisor/speak -> 200 OK (model="${model}", lang="${language || 'style-only'}", bytes=${wavBuffer.length}, ${Date.now() - reqStart}ms)`
+          );
+          res.status(200).send(wavBuffer);
+          return;
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          // Only retry without locale tag if the API rejected the language parameter specifically
+          if (language && /language|locale|unsupported|invalid_argument/i.test(msg)) {
+            console.warn(`[AgriWatch TTS] Locale "${language}" rejected on "${model}"; trying fallback locale.`);
+            continue;
+          }
+          console.warn(`[AgriWatch TTS] Model "${model}" failed (${Date.now() - reqStart}ms): ${msg}`);
+          break;
+        }
+      }
+    }
+
+    const info = extractUpstreamError(lastErr, 'Failed to generate Nigerian English audio.');
+    console.error(`[AgriWatch TTS] POST /api/advisor/speak -> ${info.status}:`, info.message);
+    res.status(info.status).json({
+      status: info.status,
+      code: info.code ?? 'TTS_ERROR',
+      error: info.message,
+    });
+  });
+
   // Resolve a safe public origin for absolute OpenGraph/Twitter image URLs.
   const resolveSafeOgImageUrl = (req: express.Request): string => {
     const envOrigin = (
@@ -1694,7 +1969,11 @@ Strict Guardrails:
       // Serve static assets first; disable automatic index serving so `/` receives
       // runtime absolute https:// og:image & twitter:image URLs even without build-time env vars.
       app.use(express.static(distPath, { index: false }));
-      app.get('*', (req, res) => {
+      app.get('*', (req, res, next) => {
+        if (req.path.startsWith('/api/')) {
+          next();
+          return;
+        }
         if (!cachedIndexHtml) {
           res.sendFile(distIndexPath);
           return;

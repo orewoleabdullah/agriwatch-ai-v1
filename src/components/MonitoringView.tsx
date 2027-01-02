@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -8,9 +8,9 @@ import {
 } from 'lucide-react';
 import type {
   AnalysisStatus,
-  CorrelationInsight,
   Farm,
   ImageQualityMetrics,
+  SensorReading,
   StreamSourceKind,
   UploadedMediaMeta,
   VisionAnalysis,
@@ -20,7 +20,10 @@ import {
   behaviorPatternLabel,
   behaviorSignalLabel,
   buildVisionJsonSummary,
+  calculateDistribution,
+  correlateVisionAndSensors,
   countReliabilityLabel,
+  filterChickenDetections,
   flockDensityLabel,
   formatDateTime,
   occlusionLevelLabel,
@@ -28,12 +31,17 @@ import {
 } from '../lib/rules';
 import { LiveCameraViewport } from './LiveCameraViewport';
 import { CorrelationCard } from './CorrelationCard';
+import { formatVisionForFarmer, type ViewMode } from '../lib/farmerCopy';
 
 interface MonitoringViewProps {
   farm: Farm;
   analyses: VisionAnalysis[];
-  correlationInsight: CorrelationInsight;
+  latestReading?: SensorReading;
   geminiConfigured: boolean;
+  viewMode?: ViewMode;
+  activeMediaId?: string | null;
+  activeScanId?: string | null;
+  onSelectScanId?: (id: string | null) => void;
   focusAnalysisId?: string | null;
   onClearFocusAnalysis?: () => void;
   onDeleteAnalysis: (analysisId: string) => void;
@@ -71,8 +79,12 @@ interface MonitoringViewProps {
 export function MonitoringView({
   farm,
   analyses,
-  correlationInsight,
+  latestReading,
   geminiConfigured,
+  viewMode = 'simple',
+  activeMediaId = null,
+  activeScanId = null,
+  onSelectScanId,
   focusAnalysisId,
   onClearFocusAnalysis,
   onDeleteAnalysis,
@@ -102,42 +114,73 @@ export function MonitoringView({
   onMediaMetadataReady,
   onMediaError,
 }: MonitoringViewProps) {
-  const [selectedAnalysisId, setSelectedAnalysisId] = useState<string | null>(
-    () => analyses[0]?.id ?? null
-  );
   const [showVerifyForm, setShowVerifyForm] = useState(false);
   const [verifyCountInput, setVerifyCountInput] = useState('');
   const [verifyNoteInput, setVerifyNoteInput] = useState('');
   const [verifyFlagged, setVerifyFlagged] = useState(false);
 
-  // Sync to newest snapshot automatically when continuous monitoring captures a new frame
-  useEffect(() => {
-    if (analyses.length > 0 && (!selectedAnalysisId || !analyses.some((a) => a.id === selectedAnalysisId))) {
-      setSelectedAnalysisId(analyses[0].id);
-    } else if (analyses.length === 0) {
-      setSelectedAnalysisId(null);
-    }
-  }, [analyses, selectedAnalysisId]);
+  const hasLoadedMedia = Boolean(streamSource && (streamUrl || webcamStream));
 
   useEffect(() => {
     if (!focusAnalysisId) return;
     if (analyses.some((a) => a.id === focusAnalysisId)) {
-      setSelectedAnalysisId(focusAnalysisId);
+      onSelectScanId?.(focusAnalysisId);
     }
     onClearFocusAnalysis?.();
-  }, [focusAnalysisId, analyses, onClearFocusAnalysis]);
+  }, [focusAnalysisId, analyses, onSelectScanId, onClearFocusAnalysis]);
 
-  const activeResult =
-    analyses.find((a) => a.id === selectedAnalysisId) ?? analyses[0] ?? undefined;
+  // Single source of truth:
+  // When a photo/video/webcam is loaded, ONLY show a scan matching the currently loaded media & activeScanId.
+  // Never fall back to an older photo's boxes, count, JSON, or observation card.
+  const activeResult = useMemo(() => {
+    if (hasLoadedMedia) {
+      if (!activeScanId) return undefined;
+      const match = analyses.find((a) => a.id === activeScanId);
+      if (!match) return undefined;
+      if (activeMediaId && match.mediaId && match.mediaId !== activeMediaId) {
+        return undefined;
+      }
+      if (uploadedMedia?.name && match.mediaName && match.mediaName !== uploadedMedia.name) {
+        return undefined;
+      }
+      return match;
+    }
+    if (activeScanId) {
+      const match = analyses.find((a) => a.id === activeScanId);
+      if (match) return match;
+    }
+    return analyses[0] ?? undefined;
+  }, [hasLoadedMedia, activeScanId, activeMediaId, uploadedMedia?.name, analyses]);
 
+  const correlationInsight = useMemo(
+    () => correlateVisionAndSensors(activeResult, latestReading, farm),
+    [activeResult, latestReading, farm]
+  );
+
+  const isSimple = viewMode === 'simple';
   const jsonPreview = activeResult ? buildVisionJsonSummary(activeResult) : null;
   const dropping = activeResult?.dropping_anomaly_check;
+  const simpleBirds = formatVisionForFarmer(activeResult);
+  const readyToInspect = hasLoadedMedia && !activeResult;
+  const boxedZoneDist = activeResult
+    ? calculateDistribution(filterChickenDetections(activeResult.detections))
+    : null;
+  const effectiveQualityGate = imageQualityWarning ?? activeResult?.imageQuality ?? null;
 
   return (
-    <div className="space-y-6">
-      {/* Main Live CCTV Station + Sensor-Fusion Breakdown */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className="xl:col-span-7 space-y-4">
+    <div className={isSimple ? 'space-y-5 max-w-3xl mx-auto' : 'space-y-6'}>
+      {isSimple && (
+        <section className="rounded-3xl border border-gray-200 bg-white p-5 sm:p-6 shadow-[0_2px_12px_rgba(11,43,24,0.03)]">
+          <h2 className="font-display text-2xl font-bold text-[#0B2B18]">Check Birds (Photo)</h2>
+          <p className="text-sm text-gray-500 mt-0.5">
+            Take a photo or upload a short video of {farm.name}.
+          </p>
+        </section>
+      )}
+
+      {/* Single persistent camera viewport across Simple and Technical views (never unmounts on toggle) */}
+      <div className={isSimple ? 'space-y-5' : 'grid grid-cols-1 xl:grid-cols-12 gap-6 items-start'}>
+        <div className={isSimple ? 'space-y-5' : 'xl:col-span-7 space-y-4'}>
           <LiveCameraViewport
             cameraId="CAM-01"
             streamSource={streamSource}
@@ -155,6 +198,7 @@ export function MonitoringView({
             geminiConfigured={geminiConfigured}
             errorMessage={cameraError}
             imageQualityWarning={imageQualityWarning}
+            viewMode={viewMode}
             onUploadVideoLoop={onUploadVideoLoop}
             onStartWebcam={onStartWebcam}
             onStopStream={onStopStream}
@@ -167,13 +211,34 @@ export function MonitoringView({
             onMediaError={onMediaError}
           />
 
-          <CorrelationCard
-            insight={correlationInsight}
-            onOpenEnvironment={onOpenEnvironment}
-          />
+          {isSimple ? (
+            <section className="rounded-3xl border border-gray-200 bg-white p-5 sm:p-6 shadow-[0_2px_12px_rgba(11,43,24,0.03)] space-y-2">
+              <p className="text-xs font-semibold text-gray-500">Birds Seen</p>
+              <h3
+                data-testid="simple-birds-headline"
+                className="font-display text-2xl font-bold text-[#0B2B18]"
+              >
+                {readyToInspect ? 'Ready to inspect — click Inspect Image Now' : simpleBirds.headline}
+              </h3>
+              <p className="text-sm text-gray-600">
+                {readyToInspect
+                  ? 'Your new photo is loaded. Tap Inspect Image Now to count the birds in this photo.'
+                  : simpleBirds.detail}
+              </p>
+              {!readyToInspect && simpleBirds.droppingNote && (
+                <p className="text-xs text-gray-500 pt-1">{simpleBirds.droppingNote}</p>
+              )}
+            </section>
+          ) : (
+            <CorrelationCard
+              insight={correlationInsight}
+              onOpenEnvironment={onOpenEnvironment}
+            />
+          )}
         </div>
 
-        {/* Structured Vision & Hygiene Inspection Panel */}
+        {/* Structured Vision & Hygiene Inspection Panel (Technical View only) */}
+        {!isSimple && (
         <section className="xl:col-span-5 rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
@@ -197,11 +262,28 @@ export function MonitoringView({
             <>
               {(() => {
                 const boxedCount = activeResult.total_detected_chickens;
+                const rawBoxedCount = activeResult.raw_boxed_count ?? boxedCount;
                 const reliability = activeResult.count_reliability;
+                const occlusionSimple =
+                  activeResult.occlusion_level === 'heavy'
+                    ? 'high'
+                    : activeResult.occlusion_level === 'moderate'
+                    ? 'medium'
+                    : 'low';
+                const rangeMin = activeResult.estimated_min ?? rawBoxedCount;
+                const rangeMax = activeResult.estimated_max ?? rawBoxedCount;
+                const rangeDisplay = rangeMin === rangeMax ? `${rangeMin}–${rangeMax}` : `${rangeMin}–${rangeMax}`;
+                const visionSourceLabel =
+                  analysisStatus === 'error'
+                    ? 'ERROR (previous valid kept)'
+                    : activeResult.vision_source ||
+                      (activeResult.source === 'gemini_vision' || activeResult.source === 'gemini_live'
+                        ? 'LIVE GEMINI'
+                        : String(activeResult.source).toUpperCase());
                 const showRange =
                   Boolean(activeResult.estimated_total_range) &&
-                  (reliability === 'low' ||
-                    rangeDiffersSignificantly(activeResult.estimated_total_range, boxedCount));
+                  (activeResult.occlusion_level === 'heavy' || reliability === 'low') &&
+                  rangeDiffersSignificantly(activeResult.estimated_total_range, boxedCount);
                 const badgeClass =
                   reliability === 'high'
                     ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
@@ -231,6 +313,7 @@ export function MonitoringView({
                           <span className="text-xs text-slate-500">birds</span>
                         </div>
                         {boxedCount >= 15 &&
+                          !activeResult.cluster_pass_active &&
                           (activeResult.flock_density === 'high' ||
                             activeResult.flock_density === 'very_dense' ||
                             activeResult.count_reliability === 'low' ||
@@ -278,6 +361,53 @@ export function MonitoringView({
                           {activityLabel(activeResult.activity_level)}
                         </p>
                       </div>
+                    </div>
+
+                    {/* Tech View Raw Verification Debug Line */}
+                    <div
+                      data-testid="tech-vision-debug-line"
+                      className="rounded-lg border border-slate-200 bg-slate-950/[0.03] px-3 py-2 font-mono text-[11px] text-slate-700 flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums"
+                    >
+                      <span>
+                        <span className="text-slate-500">Raw boxed count:</span>{' '}
+                        <strong className="text-slate-900">{rawBoxedCount}</strong>
+                      </span>
+                      <span>
+                        <span className="text-slate-500">Cluster pass active:</span>{' '}
+                        <strong
+                          className={
+                            activeResult.cluster_pass_active ? 'text-emerald-800' : 'text-slate-700'
+                          }
+                        >
+                          {activeResult.cluster_pass_active
+                            ? `yes${
+                                activeResult.cluster_zones && activeResult.cluster_zones.length > 0
+                                  ? ` (${activeResult.cluster_zones.join('/')})`
+                                  : ''
+                              }`
+                            : 'no'}
+                        </strong>
+                      </span>
+                      <span>
+                        <span className="text-slate-500">Overlay boxes:</span>{' '}
+                        <strong className="text-slate-900">
+                          {activeResult.overlay_boxes_count ?? activeResult.detections.length}
+                        </strong>
+                      </span>
+                      <span>
+                        <span className="text-slate-500">Occlusion level:</span>{' '}
+                        <strong className="text-slate-900">{occlusionSimple}</strong>
+                      </span>
+                      <span>
+                        <span className="text-slate-500">Estimated range:</span>{' '}
+                        <strong className="text-slate-900">{rangeDisplay}</strong>
+                      </span>
+                      <span>
+                        <span className="text-slate-500">Source:</span>{' '}
+                        <strong className={analysisStatus === 'error' ? 'text-red-700' : 'text-emerald-800'}>
+                          {visionSourceLabel}
+                        </strong>
+                      </span>
                     </div>
 
                     {/* Separate Count Reliability + Density/Occlusion Row */}
@@ -429,26 +559,52 @@ export function MonitoringView({
                 )}
               </div>
 
+              {/* Quality Gate Status */}
+              {effectiveQualityGate && (
+                <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700">
+                  <span className="font-semibold">
+                    Quality Gate:{' '}
+                    <span className={effectiveQualityGate.warning ? 'text-amber-700' : 'text-emerald-700'}>
+                      {effectiveQualityGate.warning ? 'Warning (Low Light / Blur)' : 'Pass'}
+                    </span>
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-500">
+                    brightness {effectiveQualityGate.meanBrightness.toFixed(0)}/255 · sharpness {effectiveQualityGate.edgeVariance.toFixed(0)}
+                  </span>
+                </div>
+              )}
+
               {/* Zone Distribution */}
-              <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-50 border border-slate-200/80 p-2.5 text-center">
-                <div>
-                  <p className="text-[10px] text-slate-500">Zone A · Left</p>
-                  <p className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
-                    {activeResult.distribution.counts.left} ({activeResult.distribution.percentages.left}%)
-                  </p>
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-50 border border-slate-200/80 p-2.5 text-center">
+                  <div>
+                    <p className="text-[10px] text-slate-500">Zone A · Left</p>
+                    <p className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                      {activeResult.distribution.counts.left} ({activeResult.distribution.percentages.left}%)
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] text-slate-500">Zone B · Center</p>
+                    <p className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                      {activeResult.distribution.counts.center} ({activeResult.distribution.percentages.center}%)
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] text-slate-500">Zone C · Right</p>
+                    <p className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                      {activeResult.distribution.counts.right} ({activeResult.distribution.percentages.right}%)
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <p className="text-[10px] text-slate-500">Zone B · Center</p>
-                  <p className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
-                    {activeResult.distribution.counts.center} ({activeResult.distribution.percentages.center}%)
-                  </p>
-                </div>
-                <div>
-                  <p className="text-[10px] text-slate-500">Zone C · Right</p>
-                  <p className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
-                    {activeResult.distribution.counts.right} ({activeResult.distribution.percentages.right}%)
-                  </p>
-                </div>
+                {boxedZoneDist &&
+                  activeResult.detections.length > 0 &&
+                  (boxedZoneDist.counts.left !== activeResult.distribution.counts.left ||
+                    boxedZoneDist.counts.center !== activeResult.distribution.counts.center ||
+                    boxedZoneDist.counts.right !== activeResult.distribution.counts.right) && (
+                    <p className="text-[10px] font-mono text-slate-500 tabular-nums px-1">
+                      Box centers (L/C/R): {boxedZoneDist.counts.left} / {boxedZoneDist.counts.center} / {boxedZoneDist.counts.right}
+                    </p>
+                  )}
               </div>
 
               {/* Behavior Pattern & Huddling Flag */}
@@ -560,17 +716,23 @@ export function MonitoringView({
               </div>
               <div className="rounded-lg border border-dashed border-slate-200 p-6 text-center">
                 <ScanLine className="w-6 h-6 text-slate-400 mx-auto" />
-                <p className="text-sm font-medium text-slate-700 mt-2">No camera feed analyzed yet</p>
+                <p className="text-sm font-medium text-slate-700 mt-2">
+                  {readyToInspect ? 'Ready to inspect — click Inspect Image Now' : 'No camera feed analyzed yet'}
+                </p>
                 <p className="text-xs text-slate-500 mt-1">
-                  Upload a poultry photo/video or enable your webcam to run real AI bird detection and sensor fusion.
+                  {readyToInspect
+                    ? 'Previous photo counts and boxes have been cleared so only this photo will be analyzed.'
+                    : 'Upload a poultry photo/video or enable your webcam to run real AI bird detection and sensor fusion.'}
                 </p>
               </div>
             </div>
           )}
         </section>
+        )}
       </div>
 
       {/* Continuous Snapshot Log */}
+      {!isSimple && (
       <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-5">
         <div className="flex items-center justify-between gap-2 mb-3">
           <h3 className="text-sm font-semibold text-slate-900">
@@ -607,7 +769,12 @@ export function MonitoringView({
                     <td className="py-2.5 pr-4">
                       <button
                         type="button"
-                        onClick={() => setSelectedAnalysisId(item.id)}
+                        onClick={() => {
+                          if (hasLoadedMedia) {
+                            onStopStream();
+                          }
+                          onSelectScanId?.(item.id);
+                        }}
                         className="font-medium text-slate-900 hover:text-[#14532D] hover:underline cursor-pointer text-left"
                       >
                         {item.label}
@@ -694,6 +861,7 @@ export function MonitoringView({
           </div>
         )}
       </section>
+      )}
     </div>
   );
 }

@@ -44,6 +44,7 @@ Precision poultry monitoring MVP combining **2-pass AI computer vision**, **envi
   - `GET /api/telemetry` and `POST /api/telemetry` **require** a valid `Authorization: Bearer <token>` JWT, verify house ownership (`house.user_id === user.id`), and scope every query/write strictly to the authenticated user.
   - `POST /api/analyze-vision` (alias: `POST /api/analyze-frame`) and `POST /api/chat` verify any supplied Bearer JWT (`401` on invalid/expired tokens) while keeping stateless inference available for judges using Local Demo Mode (no database rows read or exposed).
 - **Hybrid Fallback:** When signed out or when Supabase env vars are absent, the app runs in **Local Demo Mode** with a clear header badge and banner (`Viewing locally — Sign up or sign in to save across devices.`).
+- **Password Reset Redirect URLs:** Add your live deployment URL (and local dev URL) to **Supabase → Authentication → URL Configuration → Redirect URLs** so recovery links return cleanly to `window.location.origin`.
 - **Strictly Server-Side Secrets:** `GEMINI_API_KEY` and `SUPABASE_SECRET_KEY` (`sb_secret_...`) stay strictly inside `server.ts`. The browser only ever receives `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (`sb_publishable_...`), with runtime guards refusing secret keys in the client bundle.
 
 ---
@@ -100,11 +101,10 @@ Apply migrations in order using the Supabase CLI or SQL Editor:
 
 ### OpenGraph Social Preview Asset
 
-The source vector preview lives at `public/og-preview.svg` (`1200×630`). To rasterize `public/og-preview.png` for social crawlers (requires `sharp` or `rsvg-convert`):
+`public/og-image.png` (`1200×630`) is automatically generated before production builds via `npm run build`:
 
 ```bash
-npm i -D sharp
-node scripts/generate-og-preview.mjs
+npm run generate:og
 ```
 
 ---

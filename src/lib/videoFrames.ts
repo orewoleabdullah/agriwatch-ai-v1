@@ -59,7 +59,7 @@ export interface ExtractedFrame {
   label: string;
   base64: string;
   dataUrl: string;
-  mimeType: 'image/jpeg';
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
   width: number;
   height: number;
   imageQuality?: ImageQualityMetrics;
@@ -423,7 +423,8 @@ export async function loadAndResizeImageUrl(
   imageUrl: string,
   maxWidth = ANALYSIS_IMAGE_MAX_WIDTH,
   label = 'CAM-01 Uploaded Image',
-  jpegQuality = ANALYSIS_IMAGE_QUALITY
+  jpegQuality = ANALYSIS_IMAGE_QUALITY,
+  preferredMime?: string
 ): Promise<ExtractedFrame> {
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
@@ -448,14 +449,70 @@ export async function loadAndResizeImageUrl(
     el.src = imageUrl;
   });
 
-  const frame = await resizeImageElementToJpeg(img, maxWidth, jpegQuality);
+  const normalizedMime: 'image/jpeg' | 'image/png' | 'image/webp' =
+    preferredMime === 'image/webp' || preferredMime === 'image/png'
+      ? preferredMime
+      : 'image/jpeg';
+
+  // Preserve exact original bytes and MIME type (e.g., image/webp) when already within maxEdge and <= 4 MB
+  const srcW = img.naturalWidth || maxWidth;
+  const srcH = img.naturalHeight || 450;
+  if (
+    preferredMime &&
+    (preferredMime === 'image/webp' || preferredMime === 'image/png' || preferredMime === 'image/jpeg') &&
+    Math.max(srcW, srcH) <= maxWidth &&
+    (imageUrl.startsWith('blob:') || imageUrl.startsWith('data:'))
+  ) {
+    try {
+      const resp = await fetch(imageUrl);
+      const blob = await resp.blob();
+      if (blob.size > 0 && blob.size <= 4 * 1024 * 1024) {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Failed reading image bytes.'));
+          reader.readAsDataURL(blob);
+        });
+        const actualMime =
+          blob.type === 'image/webp' || blob.type === 'image/png' || blob.type === 'image/jpeg'
+            ? blob.type
+            : normalizedMime;
+        const canvas = document.createElement('canvas');
+        canvas.width = srcW;
+        canvas.height = srcH;
+        const ctx = canvas.getContext('2d');
+        ctx?.drawImage(img, 0, 0, srcW, srcH);
+        const imageQuality = computeImageQualityMetrics(canvas);
+        const cleanBase64 = dataUrl.replace(/^data:[^;]+;base64,/, '');
+        const fixedDataUrl = dataUrl.startsWith(`data:${actualMime};base64,`)
+          ? dataUrl
+          : `data:${actualMime};base64,${cleanBase64}`;
+        return {
+          frameIndex: 0,
+          timestampSec: 0,
+          label,
+          base64: cleanBase64,
+          dataUrl: fixedDataUrl,
+          mimeType: actualMime,
+          width: srcW,
+          height: srcH,
+          imageQuality,
+        };
+      }
+    } catch {
+      // Fall through to canvas resize preserving preferred MIME
+    }
+  }
+
+  const frame = await resizeImageElementToJpeg(img, maxWidth, jpegQuality, normalizedMime);
   return { ...frame, label };
 }
 
 export async function resizeImageElementToJpeg(
   img: HTMLImageElement,
   maxWidth = ANALYSIS_IMAGE_MAX_WIDTH,
-  jpegQuality = ANALYSIS_IMAGE_QUALITY
+  jpegQuality = ANALYSIS_IMAGE_QUALITY,
+  preferredMime: 'image/jpeg' | 'image/png' | 'image/webp' = 'image/jpeg'
 ): Promise<ExtractedFrame> {
   const srcW = img.naturalWidth || ANALYSIS_IMAGE_MAX_WIDTH;
   const srcH = img.naturalHeight || 450;
@@ -469,7 +526,15 @@ export async function resizeImageElementToJpeg(
     throw new Error('Could not initialize canvas context for image resizing.');
   }
   ctx.drawImage(img, 0, 0, targetW, targetH);
-  const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+  let dataUrl =
+    preferredMime === 'image/png'
+      ? canvas.toDataURL('image/png')
+      : canvas.toDataURL(preferredMime, jpegQuality);
+  let actualMime: 'image/jpeg' | 'image/png' | 'image/webp' = preferredMime;
+  if (!dataUrl.startsWith(`data:${preferredMime};base64,`)) {
+    dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+    actualMime = 'image/jpeg';
+  }
   const imageQuality = computeImageQualityMetrics(canvas);
   return {
     frameIndex: 0,
@@ -477,7 +542,7 @@ export async function resizeImageElementToJpeg(
     label: 'Uploaded Frame',
     base64: dataUrl.split(',')[1] || '',
     dataUrl,
-    mimeType: 'image/jpeg',
+    mimeType: actualMime,
     width: targetW,
     height: targetH,
     imageQuality,

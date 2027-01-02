@@ -50,6 +50,7 @@ interface LiveCameraViewportProps {
   errorMessage: string | null;
   imageQualityWarning?: ImageQualityMetrics | null;
   compact?: boolean;
+  viewMode?: 'simple' | 'technical';
   onUploadVideoLoop: (file: File) => void;
   onStartWebcam: () => void;
   onStopStream: () => void;
@@ -80,6 +81,7 @@ export function LiveCameraViewport({
   errorMessage,
   imageQualityWarning = null,
   compact = false,
+  viewMode = 'technical',
   onUploadVideoLoop,
   onStartWebcam,
   onStopStream,
@@ -93,9 +95,12 @@ export function LiveCameraViewport({
 }: LiveCameraViewportProps) {
   const [showOverlay, setShowOverlay] = useState(true);
   const [mediaLoading, setMediaLoading] = useState(false);
+  const [snapshotSize, setSnapshotSize] = useState<{ width: number; height: number } | null>(null);
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [clockText, setClockText] = useState(() => formatWatermarkClock(new Date()));
   const isBusy = inspecting || analysisStatus === 'extracting' || analysisStatus === 'analyzing';
   const elapsedSec = useElapsedSeconds(isBusy);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -103,6 +108,33 @@ export function LiveCameraViewport({
   useEffect(() => {
     const id = window.setInterval(() => setClockText(formatWatermarkClock(new Date())), 1000);
     return () => window.clearInterval(id);
+  }, []);
+
+  // Reset cached image dimensions whenever a new photo/video/stream is loaded
+  useEffect(() => {
+    setSnapshotSize(null);
+  }, [streamUrl, streamSource]);
+
+  // Track exact rendered stage dimensions so inner image/video + overlay wrapper excludes letterbox bars
+  useEffect(() => {
+    const node = stageRef.current;
+    if (!node) return;
+    const measure = () => {
+      const r = node.getBoundingClientRect();
+      setStageSize((prev) =>
+        Math.round(prev.width) === Math.round(r.width) && Math.round(prev.height) === Math.round(r.height)
+          ? prev
+          : { width: r.width, height: r.height }
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+    const ro = new ResizeObserver(measure);
+    ro.observe(node);
+    return () => ro.disconnect();
   }, []);
 
   // Attach MediaStream or uploaded video URL, explicitly call load(), and wait for loadedmetadata + loadeddata
@@ -167,7 +199,23 @@ export function LiveCameraViewport({
     return () => onBindVideoElement(null);
   }, [onBindVideoElement, streamSource, streamUrl, webcamStream]);
 
-  // Draw Zone A / B / C (Left / Center / Right) grid + latest Gemini bounding boxes
+  const isContinuousStreamForRect = streamSource === 'video_loop' || streamSource === 'webcam';
+  const resolvedMediaW = isContinuousStreamForRect
+    ? videoRef.current?.videoWidth || uploadedMedia?.width || undefined
+    : snapshotSize?.width || uploadedMedia?.width || undefined;
+  const resolvedMediaH = isContinuousStreamForRect
+    ? videoRef.current?.videoHeight || uploadedMedia?.height || undefined
+    : snapshotSize?.height || uploadedMedia?.height || undefined;
+
+  const hasExactRect =
+    stageSize.width > 0 &&
+    stageSize.height > 0 &&
+    Boolean(resolvedMediaW && resolvedMediaH && resolvedMediaW > 0 && resolvedMediaH > 0);
+  const innerRect = hasExactRect
+    ? computeContainedRect(stageSize.width, stageSize.height, resolvedMediaW, resolvedMediaH)
+    : null;
+
+  // Draw Zone A / B / C (Left / Center / Right) grid + latest Gemini bounding boxes directly over exact media bounds
   const drawOverlay = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -178,20 +226,10 @@ export function LiveCameraViewport({
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    if (!showOverlay) return;
+    if (!showOverlay || !latestAnalysis) return;
 
-    const hasStreamOrImage = Boolean(streamSource || latestAnalysis?.imageSrc);
-    if (!hasStreamOrImage) return;
-
-    const mediaW =
-      uploadedMedia?.width ||
-      videoRef.current?.videoWidth ||
-      undefined;
-    const mediaH =
-      uploadedMedia?.height ||
-      videoRef.current?.videoHeight ||
-      undefined;
-    const rect = computeContainedRect(w, h, mediaW, mediaH);
+    // Canvas is mounted inside the exact rendered image/video box, so normalized 0-1000 maps 1:1 to [0..w, 0..h]
+    const rect = { x: 0, y: 0, width: w, height: h };
 
     ctx.save();
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.58)';
@@ -205,27 +243,32 @@ export function LiveCameraViewport({
     ctx.stroke();
     ctx.setLineDash([]);
 
-    const dist = latestAnalysis?.distribution;
+    const dist = latestAnalysis.distribution;
+    const isNarrow = rect.width < 380;
     const zoneNames = [
-      { label: 'ZONE A · L', pct: dist?.percentages.left },
-      { label: 'ZONE B · C', pct: dist?.percentages.center },
-      { label: 'ZONE C · R', pct: dist?.percentages.right },
+      { label: isNarrow ? 'A' : 'ZONE A · L', pct: dist?.percentages.left },
+      { label: isNarrow ? 'B' : 'ZONE B · C', pct: dist?.percentages.center },
+      { label: isNarrow ? 'C' : 'ZONE C · R', pct: dist?.percentages.right },
     ];
-    ctx.font = '600 11px "IBM Plex Mono", monospace';
+    ctx.font = isNarrow
+      ? '600 10px "IBM Plex Mono", monospace'
+      : '600 11px "IBM Plex Mono", monospace';
     zoneNames.forEach((z, idx) => {
       const cx = rect.x + (rect.width / 3) * idx + rect.width / 6;
       const text = z.pct !== undefined ? `${z.label} ${z.pct}%` : z.label;
-      const tw = ctx.measureText(text).width + 14;
-      const labelY = rect.y + rect.height - 20;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.68)';
-      ctx.fillRect(cx - tw / 2, labelY - 10, tw, 20);
+      const padX = isNarrow ? 8 : 14;
+      const pillH = isNarrow ? 18 : 20;
+      const tw = Math.min(rect.width / 3 - 4, ctx.measureText(text).width + padX);
+      const labelY = rect.y + rect.height - (isNarrow ? 16 : 20);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+      ctx.fillRect(cx - tw / 2, labelY - pillH / 2, tw, pillH);
       ctx.fillStyle = '#f8fafc';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(text, cx, labelY);
     });
 
-    const detections = latestAnalysis?.detections ?? [];
+    const detections = latestAnalysis.detections ?? [];
     for (const det of detections) {
       const [ymin, xmin, ymax, xmax] = det.box_2d;
       const y = rect.y + (ymin / 1000) * rect.height;
@@ -238,7 +281,7 @@ export function LiveCameraViewport({
         !isDropping && dist && dist.maxZonePct > 65 && det.zone === dist.dominantZone;
       const color = isDropping ? '#DC2626' : isClustered ? '#F59E0B' : '#16A34A';
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = isNarrow ? 1.5 : 2;
       ctx.strokeRect(x, y, bw, bh);
 
       ctx.fillStyle = isDropping
@@ -248,21 +291,27 @@ export function LiveCameraViewport({
         : 'rgba(22, 163, 74, 0.1)';
       ctx.fillRect(x, y, bw, bh);
 
-      const labelText = isDropping ? 'dropping_anomaly' : 'chicken';
-      const tag = `${labelText} ${Math.round(det.confidence * 100)}%`;
-      ctx.font = '600 11px Inter, sans-serif';
-      const lw = ctx.measureText(tag).width + 8;
-      const ly = y > rect.y + 18 ? y - 16 : y;
+      const confPct = `${Math.round(det.confidence * 100)}%`;
+      const tag = isNarrow
+        ? isDropping
+          ? `drop ${confPct}`
+          : confPct
+        : `${isDropping ? 'dropping_anomaly' : 'chicken'} ${confPct}`;
+      ctx.font = isNarrow ? '600 9px Inter, sans-serif' : '600 11px Inter, sans-serif';
+      const lh = isNarrow ? 13 : 16;
+      const lw = ctx.measureText(tag).width + (isNarrow ? 6 : 8);
+      const lx = Math.max(rect.x, Math.min(x, rect.x + rect.width - lw));
+      const ly = y > rect.y + lh + 2 ? y - lh : y;
       ctx.fillStyle = color;
-      ctx.fillRect(x, ly, lw, 16);
+      ctx.fillRect(lx, ly, lw, lh);
       ctx.fillStyle = '#ffffff';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(tag, x + 4, ly + 8);
+      ctx.fillText(tag, lx + (isNarrow ? 3 : 4), ly + lh / 2);
     }
 
     ctx.restore();
-  }, [latestAnalysis, showOverlay, streamSource, uploadedMedia?.width, uploadedMedia?.height]);
+  }, [latestAnalysis, showOverlay, innerRect?.width, innerRect?.height]);
 
   useEffect(() => {
     drawOverlay();
@@ -440,87 +489,122 @@ export function LiveCameraViewport({
         </div>
       )}
 
-      {/* Live Video / Image Preview + Canvas Overlay Stage */}
+      {/* Live Video / Image Preview + Exact-Bounds Canvas Overlay Stage */}
       <div
+        ref={stageRef}
         className={`relative bg-slate-950 flex items-center justify-center overflow-hidden ${
           hasLiveStream || latestAnalysis?.imageSrc
             ? 'aspect-video'
             : 'min-h-[275px] sm:min-h-0 sm:aspect-video'
         }`}
       >
-        {isContinuousStream ? (
-          <video
-            ref={videoRef}
-            autoPlay
-            muted
-            playsInline
-            controls={streamSource === 'video_loop'}
-            loop={streamSource === 'video_loop'}
-            className="w-full h-full object-contain"
-          />
-        ) : hasUploadedImage && streamUrl ? (
-          <img
-            src={streamUrl}
-            alt={uploadedMedia?.name || 'Uploaded poultry preview'}
-            onLoad={(e) => {
-              const img = e.currentTarget;
-              onMediaMetadataReady?.({
-                width: img.naturalWidth || 0,
-                height: img.naturalHeight || 0,
-              });
-            }}
-            onError={() => {
-              const msg =
-                'Could not display uploaded image. Please choose a valid JPG, PNG, or WebP file.';
-              console.error('[AgriWatch Media] Image preview failed:', uploadedMedia?.name);
-              onMediaError?.(msg);
-            }}
-            className="w-full h-full object-contain"
-          />
-        ) : latestAnalysis?.imageSrc ? (
-          <img
-            src={latestAnalysis.imageSrc}
-            alt="Latest analyzed CAM-01 frame"
-            className="w-full h-full object-contain"
-          />
-        ) : (
-          <div className="text-center px-5 py-7 sm:px-8 sm:py-9 max-w-md text-slate-200">
-            <div className="w-11 h-11 rounded-xl bg-slate-800/90 border border-slate-700 flex items-center justify-center mx-auto">
-              <Camera className="w-5 h-5 text-emerald-400" />
+        {/* Exact rendered media wrapper: img/video AND canvas share identical bounds (zero letterbox offset) */}
+        <div
+          data-testid="media-exact-bounds"
+          className={
+            innerRect && (hasLiveStream || latestAnalysis?.imageSrc)
+              ? 'absolute'
+              : 'relative w-full h-full flex items-center justify-center'
+          }
+          style={
+            innerRect && (hasLiveStream || latestAnalysis?.imageSrc)
+              ? {
+                  left: `${innerRect.x}px`,
+                  top: `${innerRect.y}px`,
+                  width: `${innerRect.width}px`,
+                  height: `${innerRect.height}px`,
+                }
+              : undefined
+          }
+        >
+          {isContinuousStream ? (
+            <video
+              ref={videoRef}
+              autoPlay
+              muted
+              playsInline
+              controls={streamSource === 'video_loop'}
+              loop={streamSource === 'video_loop'}
+              className="w-full h-full object-contain"
+            />
+          ) : hasUploadedImage && streamUrl ? (
+            <img
+              src={streamUrl}
+              alt={uploadedMedia?.name || 'Uploaded poultry preview'}
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                const naturalW = img.naturalWidth || 0;
+                const naturalH = img.naturalHeight || 0;
+                if (naturalW > 0 && naturalH > 0) {
+                  setSnapshotSize({ width: naturalW, height: naturalH });
+                }
+                onMediaMetadataReady?.({
+                  width: naturalW,
+                  height: naturalH,
+                });
+              }}
+              onError={() => {
+                const msg =
+                  'Could not display uploaded image. Please choose a valid JPG, PNG, or WebP file.';
+                console.error('[AgriWatch Media] Image preview failed:', uploadedMedia?.name);
+                onMediaError?.(msg);
+              }}
+              className="w-full h-full object-contain"
+            />
+          ) : latestAnalysis?.imageSrc ? (
+            <img
+              src={latestAnalysis.imageSrc}
+              alt="Latest analyzed CAM-01 frame"
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  setSnapshotSize({ width: img.naturalWidth, height: img.naturalHeight });
+                }
+              }}
+              className="w-full h-full object-contain"
+            />
+          ) : (
+            <div className="text-center px-5 py-7 sm:px-8 sm:py-9 max-w-md text-slate-200">
+              <div className="w-11 h-11 rounded-xl bg-slate-800/90 border border-slate-700 flex items-center justify-center mx-auto">
+                <Camera className="w-5 h-5 text-emerald-400" />
+              </div>
+              <p className="text-base font-semibold text-white mt-3">No camera feed analyzed yet</p>
+              <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">
+                Upload a poultry photo/video or enable your webcam to run real AI bird detection and sensor fusion.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2.5 mt-5">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[#15803D] px-4 py-2 text-xs font-semibold text-white hover:bg-[#166534] transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Upload Photo / Video</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onStartWebcam}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/25 bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-white/20 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  <span>Enable Camera</span>
+                </button>
+              </div>
             </div>
-            <p className="text-base font-semibold text-white mt-3">No camera feed analyzed yet</p>
-            <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">
-              Upload a poultry photo/video or enable your webcam to run real AI bird detection and sensor fusion.
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-2.5 mt-5">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#15803D] px-4 py-2 text-xs font-semibold text-white hover:bg-[#166534] transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>Upload Photo / Video</span>
-              </button>
-              <button
-                type="button"
-                onClick={onStartWebcam}
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/25 bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-white/20 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Video className="w-3.5 h-3.5" />
-                <span>Enable Camera</span>
-              </button>
-            </div>
-          </div>
-        )}
+          )}
 
-        {/* Zone Grid & Bounding Boxes Overlay */}
-        <canvas
-          ref={canvasRef}
-          width={960}
-          height={540}
-          data-testid="cctv-overlay-canvas"
-          className="absolute inset-0 w-full h-full pointer-events-none"
-        />
+          {/* Zone Grid & Bounding Boxes Overlay (exact image bounds, never unmounts on viewMode toggle) */}
+          <canvas
+            ref={canvasRef}
+            width={Math.max(1, Math.round(innerRect?.width || 960))}
+            height={Math.max(1, Math.round(innerRect?.height || 540))}
+            data-testid="cctv-overlay-canvas"
+            data-overlay-visible={viewMode === 'technical' && showOverlay && Boolean(latestAnalysis) ? 'true' : 'false'}
+            className={`absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-200 ${
+              viewMode === 'technical' && showOverlay && Boolean(latestAnalysis) ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        </div>
 
         {/* Subtle CCTV Watermark */}
         {(hasLiveStream || latestAnalysis?.imageSrc) && (
@@ -574,11 +658,17 @@ export function LiveCameraViewport({
         >
           <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
           <span>
-            <strong className="font-semibold">Frame quality notice:</strong>{' '}
-            {imageQualityWarning.warning}{' '}
-            <span className="font-mono text-[11px] text-amber-800 tabular-nums">
-              (brightness {imageQualityWarning.meanBrightness.toFixed(0)}/255 · sharpness {imageQualityWarning.edgeVariance.toFixed(0)})
-            </span>
+            <strong className="font-semibold">
+              {viewMode === 'simple' ? 'Photo tip:' : 'Frame quality notice:'}
+            </strong>{' '}
+            {viewMode === 'simple'
+              ? 'This photo looks a bit dark or blurry. A brighter photo gives a clearer count.'
+              : imageQualityWarning.warning}{' '}
+            {viewMode === 'technical' && (
+              <span className="font-mono text-[11px] text-amber-800 tabular-nums">
+                (brightness {imageQualityWarning.meanBrightness.toFixed(0)}/255 · sharpness {imageQualityWarning.edgeVariance.toFixed(0)})
+              </span>
+            )}
           </span>
         </div>
       )}

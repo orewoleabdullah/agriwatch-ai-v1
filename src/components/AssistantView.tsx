@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Bot,
   Check,
+  ClipboardCheck,
   Globe,
   Loader2,
   Mic,
@@ -12,6 +13,7 @@ import {
   Send,
   ShieldAlert,
   Square,
+  Thermometer,
   User as UserIcon,
   Volume2,
   VolumeX,
@@ -26,18 +28,22 @@ import type {
   VisionAnalysis,
 } from '../types';
 import { formatShortTime, NON_DIAGNOSTIC_NOTE } from '../lib/rules';
+import { FARMER_QUICK_PROMPTS, type ViewMode } from '../lib/farmerCopy';
 import {
   COMING_SOON_LANGUAGES,
+  fetchAdvisorSpeechAudio,
   formatComingSoonToast,
   formatSpeechRecognitionError,
   mergeSpeechTranscript,
   pickPreferredEnglishVoice,
-  stripMarkdownForSpeech,
+  sanitizeTextForTts,
+  shouldFallbackToBrowserSpeech,
   UNSUPPORTED_SPEECH_MESSAGE,
   type ComingSoonLanguage,
 } from '../lib/speech';
 import { MarkdownText } from './MarkdownText';
 import { useElapsedSeconds } from '../lib/useElapsedTimer';
+import { parseWayForwardReply, stripKbCitations } from '../lib/advisorFormat';
 
 interface SpeechRecognitionResultAlternativeLike {
   transcript: string;
@@ -92,6 +98,9 @@ interface AssistantViewProps {
   messages: ChatMessage[];
   pendingPrompt: string | null;
   geminiConfigured: boolean;
+  viewMode?: ViewMode;
+  autoListenOnOpen?: boolean;
+  onClearAutoListen?: () => void;
   sending: boolean;
   streamingMessageId?: string | null;
   errorMessage: string | null;
@@ -127,6 +136,9 @@ export function AssistantView({
   messages,
   pendingPrompt,
   geminiConfigured,
+  viewMode = 'simple',
+  autoListenOnOpen = false,
+  onClearAutoListen,
   sending,
   streamingMessageId = null,
   errorMessage,
@@ -141,6 +153,8 @@ export function AssistantView({
   const [isListening, setIsListening] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [loadingSpeechMessageId, setLoadingSpeechMessageId] = useState<string | null>(null);
+  const [voiceFallbackNotice, setVoiceFallbackNotice] = useState<string | null>(null);
   const [autoReadReplies, setAutoReadReplies] = useState(false);
   const [languageToast, setLanguageToast] = useState<string | null>(null);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -153,12 +167,17 @@ export function AssistantView({
   const toastTimerRef = useRef<number | null>(null);
   const isMountedRef = useRef(true);
   const lastSeenAssistantIdRef = useRef<string | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const ttsBlobCacheRef = useRef<Map<string, string>>(new Map());
 
-  const ttsSupported =
+  const browserTtsSupported =
     typeof window !== 'undefined' &&
     'speechSynthesis' in window &&
     typeof window.speechSynthesis !== 'undefined' &&
     typeof window.SpeechSynthesisUtterance !== 'undefined';
+  // Server-side Nigerian English AI voice is available whenever online, with browser fallback
+  const ttsSupported = typeof window !== 'undefined' && (typeof Audio !== 'undefined' || browserTtsSupported);
 
   // Seed lastSeenAssistantIdRef on mount so existing history is never auto-read
   useEffect(() => {
@@ -167,9 +186,9 @@ export function AssistantView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Load available browser TTS voices (including async voiceschanged on Chrome/Edge)
+  // Load available browser TTS voices (for offline/error fallback)
   useEffect(() => {
-    if (!ttsSupported) return;
+    if (!browserTtsSupported) return;
     const synth = window.speechSynthesis;
     const syncVoices = () => {
       try {
@@ -183,9 +202,24 @@ export function AssistantView({
     return () => {
       synth.removeEventListener?.('voiceschanged', syncVoices);
     };
-  }, [ttsSupported]);
+  }, [browserTtsSupported]);
 
   const stopSpeaking = useCallback(() => {
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
+    if (audioElRef.current) {
+      try {
+        audioElRef.current.pause();
+        audioElRef.current.currentTime = 0;
+        audioElRef.current.onended = null;
+        audioElRef.current.onerror = null;
+      } catch {
+        // Ignore audio stop quirks
+      }
+      audioElRef.current = null;
+    }
     if (typeof window !== 'undefined' && window.speechSynthesis) {
       try {
         window.speechSynthesis.cancel();
@@ -193,7 +227,10 @@ export function AssistantView({
         // Ignore browser synthesis cancel quirks
       }
     }
-    setSpeakingMessageId(null);
+    if (isMountedRef.current) {
+      setLoadingSpeechMessageId(null);
+      setSpeakingMessageId(null);
+    }
   }, []);
 
   const stopListening = useCallback((abort = false) => {
@@ -216,21 +253,16 @@ export function AssistantView({
     }
   }, []);
 
-  const speakMessage = useCallback(
-    (msg: ChatMessage) => {
-      if (!ttsSupported) {
-        setVoiceError(
-          'Text-to-speech playback is not supported in this browser. Try Chrome, Edge, or Safari.'
-        );
+  const speakWithBrowserFallback = useCallback(
+    (msgId: string, cleanText: string, reasonNote?: string) => {
+      if (!browserTtsSupported) {
+        if (isMountedRef.current) {
+          setLoadingSpeechMessageId(null);
+          setSpeakingMessageId(null);
+          setVoiceError('Unable to play Nigerian English AI voice right now, and browser speech is unavailable.');
+        }
         return;
       }
-      const cleanText = stripMarkdownForSpeech(msg.content);
-      if (!cleanText) return;
-
-      // Stop mic before speaking so speech synthesis isn't transcribed back into input
-      stopListening(false);
-      setVoiceError(null);
-
       try {
         const synth = window.speechSynthesis;
         synth.cancel();
@@ -242,52 +274,158 @@ export function AssistantView({
           utterance.voice = preferredVoice;
           utterance.lang = preferredVoice.lang;
         } else {
-          utterance.lang = 'en-US';
+          utterance.lang = 'en-NG';
         }
-        utterance.rate = 1.0;
+        utterance.rate = 0.96;
 
         utterance.onstart = () => {
-          if (isMountedRef.current) setSpeakingMessageId(msg.id);
+          if (isMountedRef.current) {
+            setLoadingSpeechMessageId(null);
+            setSpeakingMessageId(msgId);
+          }
         };
         utterance.onend = () => {
           if (isMountedRef.current) {
-            setSpeakingMessageId((curr) => (curr === msg.id ? null : curr));
+            setSpeakingMessageId((curr) => (curr === msgId ? null : curr));
           }
         };
         utterance.onerror = () => {
           if (isMountedRef.current) {
-            setSpeakingMessageId((curr) => (curr === msg.id ? null : curr));
+            setLoadingSpeechMessageId(null);
+            setSpeakingMessageId((curr) => (curr === msgId ? null : curr));
           }
         };
 
-        setSpeakingMessageId(msg.id);
+        if (isMountedRef.current) {
+          setLoadingSpeechMessageId(null);
+          setSpeakingMessageId(msgId);
+          if (reasonNote) setVoiceFallbackNotice(reasonNote);
+        }
         synth.speak(utterance);
       } catch {
-        setSpeakingMessageId(null);
-        setVoiceError('Unable to play voice reply in this browser right now.');
+        if (isMountedRef.current) {
+          setLoadingSpeechMessageId(null);
+          setSpeakingMessageId(null);
+          setVoiceError('Unable to play voice reply in this browser right now.');
+        }
       }
     },
-    [stopListening, ttsSupported, voices]
+    [browserTtsSupported, voices]
   );
 
-  // Clean up speech recognition, synthesis, and toast timers on unmount
+  const playCachedAudioUrl = useCallback(
+    (msgId: string, objectUrl: string, cleanText: string) => {
+      const audio = new Audio(objectUrl);
+      audioElRef.current = audio;
+      audio.onended = () => {
+        if (audioElRef.current === audio) audioElRef.current = null;
+        if (isMountedRef.current) {
+          setSpeakingMessageId((curr) => (curr === msgId ? null : curr));
+        }
+      };
+      audio.onerror = () => {
+        if (audioElRef.current === audio) audioElRef.current = null;
+        speakWithBrowserFallback(msgId, cleanText, 'Using device English voice (audio playback fallback).');
+      };
+      setLoadingSpeechMessageId(null);
+      setSpeakingMessageId(msgId);
+      audio.play().catch(() => {
+        if (audioElRef.current === audio) audioElRef.current = null;
+        speakWithBrowserFallback(msgId, cleanText, 'Using device English voice (autoplay fallback).');
+      });
+    },
+    [speakWithBrowserFallback]
+  );
+
+  const speakMessage = useCallback(
+    (msg: ChatMessage) => {
+      const cleanText = sanitizeTextForTts(
+        viewMode === 'simple' ? stripKbCitations(msg.content) : msg.content
+      );
+      if (!cleanText) return;
+
+      // Stop mic and any active playback before starting new speech
+      stopListening(false);
+      stopSpeaking();
+      setVoiceError(null);
+      setVoiceFallbackNotice(null);
+
+      // Instant replay from cache for repeated Listen clicks on the same message
+      const cacheKey = `${msg.id}:${viewMode}`;
+      const cachedUrl = ttsBlobCacheRef.current.get(cacheKey);
+      if (cachedUrl && typeof Audio !== 'undefined') {
+        playCachedAudioUrl(msg.id, cachedUrl, cleanText);
+        return;
+      }
+
+      // If browser reports offline, fall straight back to device voice
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        speakWithBrowserFallback(msg.id, cleanText, 'Offline — using device English voice.');
+        return;
+      }
+
+      const controller = new AbortController();
+      ttsAbortRef.current = controller;
+      setLoadingSpeechMessageId(msg.id);
+
+      fetchAdvisorSpeechAudio(cleanText, controller.signal)
+        .then((result) => {
+          if (ttsAbortRef.current === controller) ttsAbortRef.current = null;
+          if (!isMountedRef.current || controller.signal.aborted) return;
+          const objectUrl = URL.createObjectURL(result.blob);
+          ttsBlobCacheRef.current.set(cacheKey, objectUrl);
+          playCachedAudioUrl(msg.id, objectUrl, cleanText);
+        })
+        .catch((err: unknown) => {
+          if (ttsAbortRef.current === controller) ttsAbortRef.current = null;
+          if (controller.signal.aborted || !isMountedRef.current) return;
+          const status = Number((err as { status?: number })?.status ?? 0);
+          if (shouldFallbackToBrowserSpeech(status) || browserTtsSupported) {
+            speakWithBrowserFallback(
+              msg.id,
+              cleanText,
+              'Using device English voice (Nigerian AI voice temporarily unavailable).'
+            );
+          } else {
+            setLoadingSpeechMessageId(null);
+            setSpeakingMessageId(null);
+            setVoiceError(
+              err instanceof Error ? err.message : 'Unable to generate voice reply right now.'
+            );
+          }
+        });
+    },
+    [
+      browserTtsSupported,
+      playCachedAudioUrl,
+      speakWithBrowserFallback,
+      stopListening,
+      stopSpeaking,
+      viewMode,
+    ]
+  );
+
+  // Clean up speech recognition, audio playback, cached blob URLs, and toast timers on unmount
   useEffect(() => {
     isMountedRef.current = true;
+    const cache = ttsBlobCacheRef.current;
     return () => {
       isMountedRef.current = false;
       stopListening(true);
-      if (typeof window !== 'undefined' && window.speechSynthesis) {
+      stopSpeaking();
+      cache.forEach((url) => {
         try {
-          window.speechSynthesis.cancel();
+          URL.revokeObjectURL(url);
         } catch {
-          // Ignore unmount cancel failure
+          // Ignore revoke failure
         }
-      }
+      });
+      cache.clear();
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, [stopListening]);
+  }, [stopListening, stopSpeaking]);
 
   // Auto-read newly received assistant replies when toggle is ON
   useEffect(() => {
@@ -402,7 +540,7 @@ export function AssistantView({
   };
 
   const handleToggleSpeaker = (msg: ChatMessage) => {
-    if (speakingMessageId === msg.id) {
+    if (speakingMessageId === msg.id || loadingSpeechMessageId === msg.id) {
       stopSpeaking();
     } else {
       speakMessage(msg);
@@ -437,6 +575,15 @@ export function AssistantView({
     stopListening(true);
     stopSpeaking();
     setVoiceError(null);
+    setVoiceFallbackNotice(null);
+    ttsBlobCacheRef.current.forEach((url) => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke failure
+      }
+    });
+    ttsBlobCacheRef.current.clear();
     lastSeenAssistantIdRef.current = null;
     onClearChat();
   };
@@ -449,46 +596,66 @@ export function AssistantView({
     });
   };
 
+  useEffect(() => {
+    if (!autoListenOnOpen) return;
+    onClearAutoListen?.();
+    if (!isListening) {
+      handleToggleListening();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoListenOnOpen]);
+
+  const isSimple = viewMode === 'simple';
+
   return (
     <div className="space-y-3.5 flex flex-col lg:h-[calc(100vh-140px)] lg:min-h-[580px]">
       {/* Farm-Specific Timeline Context Header */}
-      <section className="rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] px-5 py-3.5 shrink-0">
+      <section className="rounded-3xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] px-5 py-3.5 shrink-0">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <h2 className="text-base font-semibold text-slate-900">
-                Personalized Farm AI Advisor
-              </h2>
-              <span aria-hidden="true" className="hidden sm:inline text-slate-300">
-                ·
-              </span>
-              <span className="text-xs text-slate-500">
-                {geminiConfigured ? 'Gemini API Ready' : 'Gemini API Key Missing'}
-              </span>
+          {isSimple ? (
+            <div className="min-w-0">
+              <h2 className="font-display text-xl font-bold text-[#0B2B18]">Ask Helper</h2>
+              <p className="text-xs sm:text-sm text-gray-500 mt-0.5">
+                Tap the green button and speak in English, or tap a question below.
+              </p>
             </div>
-            <p className="text-xs text-slate-600 mt-0.5 tabular-nums">
-              Timeline loaded for <strong className="font-medium text-slate-900">{farm.name}</strong>: {analysesCount} snapshot{analysesCount === 1 ? '' : 's'} · {readingsCount} reading{readingsCount === 1 ? '' : 's'} · {activeAlerts.length} active alert{activeAlerts.length === 1 ? '' : 's'} · Current fusion:{' '}
-              <strong className="font-medium text-slate-900">{correlationInsight.title}</strong>
-            </p>
-            <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-              Day {farm.flockAgeDays ?? 21} · Latest sensors:{' '}
-              {latestReading
-                ? latestReading.temperature === null ||
-                  latestReading.humidity === null ||
-                  (latestReading.sensorHealth && latestReading.sensorHealth !== 'ok')
-                  ? 'Sensor Fault / Offline'
-                  : `${latestReading.temperature.toFixed(1)}°C / ${latestReading.humidity.toFixed(0)}% RH${
-                      latestReading.thi != null && Number.isFinite(latestReading.thi)
-                        ? ` · THI ${latestReading.thi.toFixed(1)}`
-                        : ''
-                    }`
-                : 'none yet'}{' '}
-              · Latest frame:{' '}
-              {latestAnalysis
-                ? `${latestAnalysis.total_detected_chickens} birds (${latestAnalysis.activity_level})`
-                : 'No vision scans uploaded yet'}
-            </p>
-          </div>
+          ) : (
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <h2 className="text-base font-semibold text-slate-900">
+                  Personalized Farm AI Advisor
+                </h2>
+                <span aria-hidden="true" className="hidden sm:inline text-slate-300">
+                  ·
+                </span>
+                <span className="text-xs text-slate-500">
+                  {geminiConfigured ? 'Gemini API Ready' : 'Gemini API Key Missing'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 mt-0.5 tabular-nums">
+                Timeline loaded for <strong className="font-medium text-slate-900">{farm.name}</strong>: {analysesCount} snapshot{analysesCount === 1 ? '' : 's'} · {readingsCount} reading{readingsCount === 1 ? '' : 's'} · {activeAlerts.length} active alert{activeAlerts.length === 1 ? '' : 's'} · Current fusion:{' '}
+                <strong className="font-medium text-slate-900">{correlationInsight.title}</strong>
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                Day {farm.flockAgeDays ?? 21} · Latest sensors:{' '}
+                {latestReading
+                  ? latestReading.temperature === null ||
+                    latestReading.humidity === null ||
+                    (latestReading.sensorHealth && latestReading.sensorHealth !== 'ok')
+                    ? 'Sensor Fault / Offline'
+                    : `${latestReading.temperature.toFixed(1)}°C / ${latestReading.humidity.toFixed(0)}% RH${
+                        latestReading.thi != null && Number.isFinite(latestReading.thi)
+                          ? ` · THI ${latestReading.thi.toFixed(1)}`
+                          : ''
+                      }`
+                  : 'none yet'}{' '}
+                · Latest frame:{' '}
+                {latestAnalysis
+                  ? `${latestAnalysis.total_detected_chickens} birds (${latestAnalysis.activity_level})`
+                  : 'No vision scans uploaded yet'}
+              </p>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2.5 self-start lg:self-auto shrink-0">
             <button
               type="button"
@@ -536,9 +703,15 @@ export function AssistantView({
       </section>
 
       {/* Non-Diagnostic Guardrail Strip */}
-      <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-600 shrink-0">
-        <strong className="font-medium text-slate-800">Early-Warning Advisor Only:</strong> {NON_DIAGNOSTIC_NOTE}
-      </div>
+      {isSimple ? (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2 text-xs text-amber-950 shrink-0">
+          For early help only. Always call a vet for sick birds.
+        </div>
+      ) : (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-600 shrink-0">
+          <strong className="font-medium text-slate-800">Early-Warning Advisor Only:</strong> {NON_DIAGNOSTIC_NOTE}
+        </div>
+      )}
 
       {/* Real API Error Banner (only shown if no inline error bubble is already rendered in thread) */}
       {errorMessage && !messages.some((m) => Boolean(m.error)) && (
@@ -578,18 +751,64 @@ export function AssistantView({
       )}
 
       {/* Chat Thread */}
-      <section className="flex-1 min-h-[260px] max-h-[55vh] lg:min-h-0 lg:max-h-none overflow-y-auto rounded-2xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-4 sm:p-5 space-y-5">
+      <section className="flex-1 min-h-[280px] max-h-[56vh] lg:min-h-0 lg:max-h-none overflow-y-auto rounded-3xl border border-gray-200 bg-white shadow-[0_1px_8px_rgba(11,43,24,0.03)] p-4 sm:p-6 space-y-5">
         {messages.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-center py-8">
-            <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-center text-blue-600">
-              <Bot className="w-6 h-6" />
+          <div className="h-full flex flex-col items-center justify-center text-center py-6 sm:py-8 gap-5">
+            <button
+              type="button"
+              onClick={handleToggleListening}
+              aria-pressed={isListening}
+              aria-label={isListening ? 'Stop listening' : 'Tap to Speak'}
+              className={`relative shrink-0 aspect-square w-24 h-24 rounded-full flex items-center justify-center shadow-lg transition-all active:scale-95 cursor-pointer ${
+                isListening
+                  ? 'bg-red-600 text-white ring-8 ring-red-100'
+                  : 'bg-[#14532D] hover:bg-[#0B2B18] text-white ring-8 ring-[#EDF7F0]'
+              }`}
+            >
+              {isListening ? (
+                <MicOff className="w-10 h-10" />
+              ) : (
+                <Mic className="w-10 h-10" />
+              )}
+            </button>
+            <div className="space-y-1">
+              <h3 className="font-display text-xl sm:text-2xl font-bold text-[#0B2B18]">
+                {isListening ? 'Listening… speak now' : 'Tap to Speak'}
+              </h3>
+              <p className="text-sm text-gray-500 max-w-sm">
+                Ask about heat, water, or sick birds in {farm.name}. Replies can be read aloud in English.
+              </p>
             </div>
-            <h3 className="text-base font-semibold text-slate-900 mt-3">
-              Farm-Specific Advisory for {farm.name}
-            </h3>
-            <p className="text-xs text-slate-500 mt-1 max-w-md">
-              Type or tap the microphone to ask in English about CAM-01 snapshots, dropping/behaviour logs, sensor trends, or correlated alerts. Every reply can also be read aloud.
-            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 w-full max-w-xl">
+              {FARMER_QUICK_PROMPTS.map((item) => {
+                const Icon =
+                  item.id === 'hot'
+                    ? Thermometer
+                    : item.id === 'sick'
+                    ? ShieldAlert
+                    : ClipboardCheck;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    disabled={sending}
+                    onClick={() => handleQuickPrompt(item.prompt)}
+                    className={`rounded-2xl border px-4 py-3.5 text-left flex sm:flex-col items-center sm:items-start gap-3 sm:gap-2 transition-colors cursor-pointer disabled:opacity-60 ${
+                      item.id === 'sick'
+                        ? 'border-amber-200 bg-amber-50/70 hover:bg-amber-100/70 text-[#0B2B18]'
+                        : 'border-gray-200 bg-[#F8FAF9] hover:bg-[#EDF7F0] hover:border-emerald-200 text-[#0B2B18]'
+                    }`}
+                  >
+                    <Icon
+                      className={`w-5 h-5 shrink-0 ${
+                        item.id === 'sick' ? 'text-amber-700' : 'text-[#15803D]'
+                      }`}
+                    />
+                    <span className="text-sm font-semibold leading-snug">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         ) : (
           messages.map((msg) => {
@@ -656,16 +875,74 @@ export function AssistantView({
                   ) : (
                     <>
                       {msg.safetyRefusal && (
-                        <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+                        <div className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
                           <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                           <span>
-                            <strong className="font-semibold">Clinical Safety Guardrail:</strong>{' '}
-                            Diagnosis and medication dosing refused deterministically before model invocation. Follow biosecurity isolation steps and consult a licensed veterinarian.
+                            {viewMode === 'simple' ? (
+                              <>
+                                <strong className="font-semibold">Vet Safety First:</strong>{' '}
+                                I cannot diagnose disease or give medicine doses. Follow the safe steps below and call a licensed vet.
+                              </>
+                            ) : (
+                              <>
+                                <strong className="font-semibold">Clinical Safety Guardrail:</strong>{' '}
+                                Diagnosis and medication dosing refused deterministically before model invocation. Follow biosecurity isolation steps and consult a licensed veterinarian.
+                              </>
+                            )}
                           </span>
                         </div>
                       )}
-                      <MarkdownText text={msg.content} />
-                      {msg.citations && msg.citations.length > 0 && (
+                      {(() => {
+                        const isSimpleView = viewMode === 'simple';
+                        const structured = parseWayForwardReply(msg.content, isSimpleView);
+                        if (structured.usedStructuredLayout) {
+                          return (
+                            <div className="space-y-3">
+                              {structured.summary && (
+                                <div className="space-y-1">
+                                  <p className="text-[10px] font-bold uppercase tracking-wider text-[#15803D]">
+                                    What&apos;s happening
+                                  </p>
+                                  <div className="text-sm leading-relaxed text-[#0B2B18]">
+                                    <MarkdownText text={structured.summary} />
+                                  </div>
+                                </div>
+                              )}
+                              <div className="rounded-xl border border-emerald-200/80 bg-white px-3.5 py-3 space-y-2">
+                                <p className="text-[10px] font-bold uppercase tracking-wider text-[#14532D]">
+                                  What to do next
+                                </p>
+                                <ul className="space-y-2">
+                                  {structured.steps.map((step, idx) => (
+                                    <li
+                                      key={idx}
+                                      className="flex items-start gap-2.5 text-sm leading-snug text-[#0B2B18]"
+                                    >
+                                      <span className="mt-0.5 w-4 h-4 rounded-full bg-[#EDF7F0] border border-emerald-300 text-[#15803D] flex items-center justify-center shrink-0">
+                                        <Check className="w-2.5 h-2.5 stroke-[2.75]" />
+                                      </span>
+                                      <span className="min-w-0 flex-1">
+                                        <MarkdownText text={step} />
+                                      </span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                              {structured.closingNote && (
+                                <div className="text-xs font-medium leading-relaxed text-amber-900 bg-amber-50/70 border border-amber-200/80 rounded-xl px-3 py-2">
+                                  <MarkdownText text={structured.closingNote} />
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+                        return (
+                          <MarkdownText
+                            text={isSimpleView ? stripKbCitations(msg.content) : msg.content}
+                          />
+                        );
+                      })()}
+                      {viewMode === 'technical' && msg.citations && msg.citations.length > 0 && (
                         <div className="flex flex-wrap items-center gap-1.5 pt-1">
                           {msg.citations.map((code) => (
                             <span
@@ -678,7 +955,9 @@ export function AssistantView({
                         </div>
                       )}
                       <p className="text-[10px] text-slate-500 pt-2 border-t border-slate-200/80">
-                        Early warning guidance only — not a veterinary diagnosis.
+                        {viewMode === 'simple'
+                          ? 'Early warning help only — always call a vet for sick birds.'
+                          : 'Early warning guidance only — not a veterinary diagnosis.'}
                       </p>
                     </>
                   )}
@@ -708,37 +987,47 @@ export function AssistantView({
                         )}
                       </div>
 
-                      {msg.role === 'assistant' && (
-                        <button
-                          type="button"
-                          onClick={() => handleToggleSpeaker(msg)}
-                          aria-label={isSpeaking ? 'Stop reading reply aloud' : 'Listen to reply in English'}
-                          title={
-                            ttsSupported
-                              ? isSpeaking
-                                ? 'Stop reading aloud'
-                                : 'Read reply aloud in English'
-                              : 'Text-to-speech is unavailable in this browser'
-                          }
-                          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer min-h-[30px] ${
-                            isSpeaking
-                              ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
-                              : 'border-slate-200 bg-white text-slate-700 hover:border-emerald-300 hover:text-[#14532D] hover:bg-emerald-50/50'
-                          }`}
-                        >
-                          {isSpeaking ? (
-                            <>
-                              <Square className="w-3 h-3 fill-current" />
-                              <span>Stop</span>
-                            </>
-                          ) : (
-                            <>
-                              <Volume2 className="w-3.5 h-3.5" />
-                              <span>Listen</span>
-                            </>
-                          )}
-                        </button>
-                      )}
+                      {msg.role === 'assistant' && (() => {
+                        const isLoadingVoice = loadingSpeechMessageId === msg.id;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleSpeaker(msg)}
+                            aria-label={
+                              isSpeaking || isLoadingVoice
+                                ? 'Stop Nigerian English voice reply'
+                                : 'Listen in Nigerian English'
+                            }
+                            title={
+                              isSpeaking || isLoadingVoice
+                                ? 'Stop voice playback'
+                                : 'Play warm Nigerian English voice reply'
+                            }
+                            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer min-h-[30px] ${
+                              isSpeaking || isLoadingVoice
+                                ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
+                                : 'border-slate-200 bg-white text-slate-700 hover:border-emerald-300 hover:text-[#14532D] hover:bg-emerald-50/50'
+                            }`}
+                          >
+                            {isLoadingVoice ? (
+                              <>
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                <span>Loading…</span>
+                              </>
+                            ) : isSpeaking ? (
+                              <>
+                                <Square className="w-3 h-3 fill-current" />
+                                <span>Stop</span>
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="w-3.5 h-3.5" />
+                                <span>{isSimple ? 'Read Aloud' : 'Listen'}</span>
+                              </>
+                            )}
+                          </button>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
@@ -780,19 +1069,36 @@ export function AssistantView({
 
       {/* Quick Prompts, Language Selector, & Voice-Enabled Composer */}
       <section className="space-y-2 shrink-0">
-        <div className="flex flex-wrap gap-2">
-          {QUICK_PROMPTS.map((prompt) => (
-            <button
-              key={prompt}
-              type="button"
-              onClick={() => handleQuickPrompt(prompt)}
-              disabled={sending}
-              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition-colors cursor-pointer disabled:opacity-60"
-            >
-              {prompt}
-            </button>
-          ))}
-        </div>
+        {!isSimple && (
+          <div className="flex flex-wrap gap-2">
+            {QUICK_PROMPTS.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                onClick={() => handleQuickPrompt(prompt)}
+                disabled={sending}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {prompt}
+              </button>
+            ))}
+          </div>
+        )}
+        {isSimple && messages.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {FARMER_QUICK_PROMPTS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleQuickPrompt(item.prompt)}
+                disabled={sending}
+                className="rounded-full border border-gray-200 bg-white px-3.5 py-2 text-xs font-semibold text-[#0B2B18] hover:bg-[#EDF7F0] hover:border-emerald-200 transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Language Support Bar */}
         <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 space-y-1.5">
@@ -840,10 +1146,12 @@ export function AssistantView({
           </div>
 
           <p className="text-[11px] text-slate-500 leading-snug">
-            Voice &amp; text support currently available in{' '}
-            <strong className="font-semibold text-slate-700">English</strong>. Nigerian local languages (
-            <strong className="font-medium text-slate-600">Pidgin, Yoruba, Hausa</strong>) are coming soon.
+            Natural <strong className="font-semibold text-[#14532D]">Nigerian English AI voice</strong> active (with device fallback if offline).{' '}
+            Local languages (<strong className="font-medium text-slate-600">Pidgin, Yoruba, Hausa</strong>) are coming soon.
           </p>
+          {voiceFallbackNotice && (
+            <p className="text-[11px] text-amber-800 leading-snug">{voiceFallbackNotice}</p>
+          )}
         </div>
 
         {/* Non-intrusive Coming-Soon Language Toast */}
@@ -923,6 +1231,8 @@ export function AssistantView({
             placeholder={
               isListening
                 ? 'Listening in English… speak clearly into your microphone'
+                : viewMode === 'simple'
+                ? 'Ask about heat, water, or sick birds…'
                 : `Ask in English about ${farm.name}'s camera timeline, sensor trends, or alerts…`
             }
             aria-label="Message AI Poultry Advisor"

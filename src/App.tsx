@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity,
   ArrowLeft,
   Bell,
   Bot,
   Camera,
+  CheckCircle2,
   Eye,
   EyeOff,
+  KeyRound,
   LayoutDashboard,
   LogIn,
   LogOut,
+  Mail,
   Menu,
   Moon,
   Settings,
@@ -76,16 +80,23 @@ import {
   storageModeLabel,
 } from './lib/storage';
 import {
+  classifyPasswordResetError,
   classifySupabaseAuthError,
   getSupabaseClient,
   hasSharedDemoCredentials,
+  isRecoveryUrl,
   isSupabaseConfigured,
+  PASSWORD_RESET_NEUTRAL_MESSAGE,
+  requestPasswordResetEmail,
   signInWithSharedDemoAccount,
   signInWithSupabase,
   signOutFromSupabase,
   signUpWithSupabase,
+  updatePasswordWithSupabase,
+  validateNewPasswordPair,
 } from './lib/supabase';
 import { isRateLimitError } from './lib/rateLimit';
+import { loadSavedViewMode, saveViewMode, type ViewMode } from './lib/farmerCopy';
 import { DashboardView } from './components/DashboardView';
 import { MonitoringView } from './components/MonitoringView';
 import { EnvironmentView } from './components/EnvironmentView';
@@ -94,6 +105,16 @@ import { AssistantView } from './components/AssistantView';
 import { SettingsView } from './components/SettingsView';
 import { LandingPage } from './components/LandingPage';
 import { InteractiveEmeraldSurface } from './components/InteractiveEmeraldSurface';
+import {
+  APP_PAGE_TO_PATH,
+  APP_ROUTES,
+  appPageFromPath,
+  authModeFromPath,
+  isDashboardPath,
+  normalizePathname,
+  pathFromAuthMode,
+  resolveRouteRedirect,
+} from './lib/routes';
 
 const NAV_ITEMS: Array<{
   id: AppPage;
@@ -101,18 +122,41 @@ const NAV_ITEMS: Array<{
   shortLabel: string;
   icon: typeof LayoutDashboard;
 }> = [
-  { id: 'dashboard', label: 'Overview', shortLabel: 'Home', icon: LayoutDashboard },
-  { id: 'monitoring', label: 'Live CCTV', shortLabel: 'CCTV', icon: Camera },
-  { id: 'environment', label: 'Sensor Stream', shortLabel: 'Sensors', icon: Activity },
+  { id: 'dashboard', label: 'Home', shortLabel: 'Home', icon: LayoutDashboard },
+  { id: 'monitoring', label: 'Check Birds', shortLabel: 'Birds', icon: Camera },
+  { id: 'environment', label: 'Room Heat', shortLabel: 'Heat', icon: Activity },
   { id: 'alerts', label: 'Alerts', shortLabel: 'Alerts', icon: Bell },
-  { id: 'assistant', label: 'AI Advisor', shortLabel: 'AI Chat', icon: Bot },
-  { id: 'settings', label: 'Farms & Settings', shortLabel: 'Settings', icon: Settings },
+  { id: 'assistant', label: 'Ask Helper', shortLabel: 'Helper', icon: Bot },
 ];
 
 export default function App() {
+  const location = useLocation();
+  const navigate = useNavigate();
   const [db, setDb] = useState<AppDatabase>(() => loadDatabase());
-  const [activePage, setActivePage] = useState<AppPage>('dashboard');
+  const [activePage, setActivePage] = useState<AppPage>(
+    () => appPageFromPath(location.pathname) ?? 'dashboard'
+  );
+  const goToPage = useCallback(
+    (page: AppPage, options?: { replace?: boolean }) => {
+      setActivePage(page);
+      navigate(APP_PAGE_TO_PATH[page], options);
+    },
+    [navigate]
+  );
+  const [viewMode, setViewMode] = useState<ViewMode>(() => loadSavedViewMode());
+  const [autoListenAssistant, setAutoListenAssistant] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const handleChangeViewMode = useCallback((mode: ViewMode) => {
+    setViewMode(mode);
+    saveViewMode(mode);
+  }, []);
+
+  // Always land at the top of the new screen so the top banner stays unclipped under the sticky header
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [activePage]);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [whatsappConfigured, setWhatsappConfigured] = useState(false);
   const whatsappAutoCooldownRef = useRef(new WhatsAppCooldownTracker());
@@ -131,6 +175,8 @@ export default function App() {
   const [rateLimitCooldownSec, setRateLimitCooldownSec] = useState(0);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [imageQualityWarning, setImageQualityWarning] = useState<ImageQualityMetrics | null>(null);
+  const [activeMediaId, setActiveMediaId] = useState<string | null>(null);
+  const [activeScanId, setActiveScanId] = useState<string | null>(null);
   const [isOffline, setIsOffline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   );
@@ -139,6 +185,7 @@ export default function App() {
   const analysisAbortRef = useRef<AbortController | null>(null);
   const streamUrlRef = useRef<string | null>(null);
   const webcamStreamRef = useRef<MediaStream | null>(null);
+  const activeMediaIdRef = useRef<string | null>(null);
   const dbRef = useRef(db);
   const activeUserIdForSyncRef = useRef<string | null>(db.activeUserId);
   activeUserIdForSyncRef.current = db.activeUserId;
@@ -164,12 +211,48 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Onboarding auth state
-  const [unauthScreen, setUnauthScreen] = useState<'landing' | 'auth'>('landing');
-  const [onboardMode, setOnboardMode] = useState<'signup' | 'login'>('login');
+  const initialRecoveryDetected = useMemo(
+    () =>
+      typeof window !== 'undefined' && isRecoveryUrl(window.location.hash, window.location.search),
+    []
+  );
+  const initialAuthMode = authModeFromPath(location.pathname);
+  const [unauthScreen, setUnauthScreen] = useState<'landing' | 'auth'>(
+    initialRecoveryDetected || initialAuthMode ? 'auth' : 'landing'
+  );
+  const [onboardMode, setOnboardMode] = useState<
+    'signup' | 'login' | 'forgot_password' | 'reset_password'
+  >(initialRecoveryDetected ? 'reset_password' : initialAuthMode ?? 'login');
   const [onboardName, setOnboardName] = useState('');
   const [onboardEmail, setOnboardEmail] = useState('');
   const [onboardPassword, setOnboardPassword] = useState('');
   const [showOnboardPassword, setShowOnboardPassword] = useState(false);
+  const [resetSentNeutral, setResetSentNeutral] = useState(false);
+  const [resetRequiresLiveAuthNotice, setResetRequiresLiveAuthNotice] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [resetSuccessMessage, setResetSuccessMessage] = useState<string | null>(null);
+  const [passwordRecoveryActive, setPasswordRecoveryActive] = useState(initialRecoveryDetected);
+  const recoveryModeRef = useRef(initialRecoveryDetected);
+  const pendingRecoveryUserRef = useRef<{
+    id: string;
+    email?: string;
+    created_at?: string;
+    user_metadata?: Record<string, unknown>;
+  } | null>(null);
+  const hydrateSupabaseUserRef = useRef<
+    | ((sbUser: {
+        id: string;
+        email?: string;
+        created_at?: string;
+        user_metadata?: Record<string, unknown>;
+      }) => void)
+    | null
+  >(null);
+  const recoveryRedirectTimerRef = useRef<number | null>(null);
+  const pendingSignOutToLandingRef = useRef(false);
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardNotice, setOnboardNotice] = useState<string | null>(null);
   const [onboardSubmitting, setOnboardSubmitting] = useState(false);
@@ -292,9 +375,37 @@ export default function App() {
       });
     };
 
+    hydrateSupabaseUserRef.current = hydrateSupabaseUser;
+
+    const enterPasswordRecoveryMode = (
+      sbUser: {
+        id: string;
+        email?: string;
+        created_at?: string;
+        user_metadata?: Record<string, unknown>;
+      } | null
+    ) => {
+      recoveryModeRef.current = true;
+      pendingRecoveryUserRef.current = sbUser;
+      setPasswordRecoveryActive(true);
+      setUnauthScreen('auth');
+      setOnboardMode('reset_password');
+      setOnboardError(null);
+      setOnboardNotice(null);
+      setOnboardRateLimited(false);
+      setResetSentNeutral(false);
+      setResetRequiresLiveAuthNotice(false);
+      setResetSuccessMessage(null);
+      navigate(APP_ROUTES.resetPassword, { replace: true });
+    };
+
     void client.auth.getSession().then(({ data }) => {
       const hasSession = Boolean(data.session?.user);
       setHasSupabaseSession(hasSession);
+      if (recoveryModeRef.current || isRecoveryUrl(window.location.hash, window.location.search)) {
+        enterPasswordRecoveryMode(data.session?.user ?? null);
+        return;
+      }
       if (data.session?.user) {
         hydrateSupabaseUser(data.session.user);
       }
@@ -303,15 +414,53 @@ export default function App() {
     const { data: sub } = client.auth.onAuthStateChange((event, session) => {
       const hasSession = Boolean(session?.user);
       setHasSupabaseSession(hasSession);
+      if (event === 'PASSWORD_RECOVERY') {
+        enterPasswordRecoveryMode(session?.user ?? null);
+        return;
+      }
+      if (recoveryModeRef.current) {
+        if (session?.user) {
+          pendingRecoveryUserRef.current = session.user;
+        }
+        return;
+      }
       if (session?.user && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'INITIAL_SESSION')) {
         hydrateSupabaseUser(session.user);
       }
     });
 
     return () => {
+      hydrateSupabaseUserRef.current = null;
       sub.subscription.unsubscribe();
     };
   }, [supabaseEnabled]);
+
+  // Also intercept client-side navigation to a recovery hash (works in both Supabase & Local Demo Mode)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleHashChange = () => {
+      if (isRecoveryUrl(window.location.hash, window.location.search)) {
+        recoveryModeRef.current = true;
+        setPasswordRecoveryActive(true);
+        setUnauthScreen('auth');
+        setOnboardMode('reset_password');
+        setOnboardError(null);
+        setOnboardNotice(null);
+        setOnboardRateLimited(false);
+        setResetSentNeutral(false);
+        setResetRequiresLiveAuthNotice(false);
+        setResetSuccessMessage(null);
+        navigate(APP_ROUTES.resetPassword, { replace: true });
+      }
+    };
+    window.addEventListener('hashchange', handleHashChange);
+    return () => {
+      window.removeEventListener('hashchange', handleHashChange);
+      if (recoveryRedirectTimerRef.current !== null) {
+        window.clearTimeout(recoveryRedirectTimerRef.current);
+      }
+    };
+  }, []);
 
   // Load persisted Supabase workspace when authenticated with a real Supabase session
   useEffect(() => {
@@ -542,8 +691,15 @@ export default function App() {
   const handleStopStream = useCallback(() => {
     analysisAbortRef.current?.abort();
     analysisAbortRef.current = null;
+    inspectingRef.current = false;
+    setInspectingFrame(false);
     setMonitoringActive(false);
     setCameraError(null);
+    setAnalysisStatus('idle');
+    activeMediaIdRef.current = null;
+    setActiveMediaId(null);
+    setActiveScanId(null);
+    setFocusAnalysisId(null);
     if (webcamStreamRef.current) {
       webcamStreamRef.current.getTracks().forEach((t) => t.stop());
       webcamStreamRef.current = null;
@@ -591,8 +747,18 @@ export default function App() {
 
       analysisAbortRef.current?.abort();
       analysisAbortRef.current = null;
+      inspectingRef.current = false;
+      setInspectingFrame(false);
       setMonitoringActive(false);
       setCameraError(null);
+      setAnalysisStatus('idle');
+      setImageQualityWarning(null);
+      // Immediately clear previous photo's active scan binding before any new scan runs
+      const nextMediaId = `media_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      activeMediaIdRef.current = nextMediaId;
+      setActiveMediaId(nextMediaId);
+      setActiveScanId(null);
+      setFocusAnalysisId(null);
 
       if (webcamStreamRef.current) {
         webcamStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -611,6 +777,7 @@ export default function App() {
         setStreamSource(validation.kind === 'video' ? 'video_loop' : 'image_upload');
         setStreamLabel(file.name.replace(/\.[^.]+$/, ''));
         setUploadedMedia({
+          mediaId: nextMediaId,
           name: file.name,
           sizeBytes: file.size,
           mimeType: validation.normalizedMime,
@@ -674,6 +841,13 @@ export default function App() {
         streamUrlRef.current = null;
         setStreamUrl(null);
       }
+      const webcamMediaId = `webcam_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      activeMediaIdRef.current = webcamMediaId;
+      setActiveMediaId(webcamMediaId);
+      setActiveScanId(null);
+      setFocusAnalysisId(null);
+      setAnalysisStatus('idle');
+      setImageQualityWarning(null);
       webcamStreamRef.current = media;
       setUploadedMedia(null);
       setWebcamStream(media);
@@ -715,6 +889,8 @@ export default function App() {
         return;
       }
 
+      const requestMediaId = activeMediaIdRef.current;
+      const requestMediaName = uploadedMedia?.name ?? '';
       const abortController = new AbortController();
       analysisAbortRef.current?.abort();
       analysisAbortRef.current = abortController;
@@ -722,6 +898,7 @@ export default function App() {
       setInspectingFrame(true);
       setAnalysisStatus('extracting');
       setCameraError(null);
+      setActiveScanId(null);
 
       try {
         const tsLabel = new Date().toLocaleTimeString([], {
@@ -743,7 +920,8 @@ export default function App() {
             streamUrlRef.current,
             ANALYSIS_IMAGE_MAX_WIDTH,
             label,
-            ANALYSIS_IMAGE_QUALITY
+            ANALYSIS_IMAGE_QUALITY,
+            uploadedMedia?.mimeType
           );
         } else {
           const videoEl = activeVideoRef.current;
@@ -791,7 +969,7 @@ export default function App() {
           THUMBNAIL_JPEG_QUALITY
         );
 
-        if (abortController.signal.aborted) {
+        if (abortController.signal.aborted || activeMediaIdRef.current !== requestMediaId) {
           return;
         }
 
@@ -801,11 +979,14 @@ export default function App() {
           imageSrc: compactThumbnail,
           frames: payload.frames?.map((f) => ({ ...f, imageSrc: '' })),
           id: `va_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          mediaId: requestMediaId ?? undefined,
+          mediaName: requestMediaName || undefined,
           farmId: activeFarm.id,
           userId: activeUser.id,
           timestamp: new Date().toISOString(),
         };
 
+        setActiveScanId(saved.id);
         setAnalysisStatus('success');
         setDb((prev) => {
           const newAlerts = evaluateVisionAlerts(saved, activeFarm, prev.alerts, latestReading);
@@ -1035,8 +1216,8 @@ export default function App() {
           );
         } else {
           showToast(
-            `Applied reading: ${reading.temperature?.toFixed(1) ?? '—'}°C / ${reading.humidity?.toFixed(0) ?? '—'}% RH${
-              isOffline ? ' (saved offline)' : ''
+            `Saved ${reading.temperature?.toFixed(1) ?? '—'}°C · ${reading.humidity?.toFixed(0) ?? '—'}%${
+              isOffline ? ' (offline)' : ''
             }`
           );
         }
@@ -1262,12 +1443,12 @@ export default function App() {
 
   const handleInspectSourceReading = (readingId: string) => {
     setFocusReadingId(readingId);
-    setActivePage('environment');
+    goToPage('environment');
   };
 
   const handleInspectSourceAnalysis = (analysisId: string) => {
     setFocusAnalysisId(analysisId);
-    setActivePage('monitoring');
+    goToPage('monitoring');
   };
 
   const dispatchAssistantRequest = useCallback(
@@ -1516,7 +1697,7 @@ export default function App() {
 
   const handleExplainAlertWithAI = (alert: AlertItem) => {
     if (!activeFarm) return;
-    setActivePage('assistant');
+    goToPage('assistant');
     const prompt = `Explain why the "${alert.title}" alert fired in ${activeFarm.name}. Camera saw: "${alert.cameraSaw ?? 'n/a'}". Sensors read: "${alert.sensorsRead ?? 'n/a'}". What should I inspect physically and when should I contact a vet?`;
     setPendingAssistantPrompt(prompt);
   };
@@ -1764,6 +1945,7 @@ export default function App() {
       activeFarmByUser: { ...prev.activeFarmByUser, [userId]: starterFarm.id },
     }));
     setActivePage('dashboard');
+    navigate(APP_ROUTES.dashboard, { replace: true });
     showToast(`Created live monitoring workspace for ${params.name}.`);
     return null;
   };
@@ -1787,6 +1969,7 @@ export default function App() {
       if (result?.session?.user) {
         setHasSupabaseSession(true);
         setActivePage('dashboard');
+        navigate(APP_ROUTES.dashboard);
         showToast('Signed into shared Demo Farm account (Supabase Sync).');
         return;
       }
@@ -1835,7 +2018,8 @@ export default function App() {
         };
       });
       setActivePage('dashboard');
-      showToast(`Opened ${DEMO_FARM_DEFAULTS.farmName} (SIMULATED telemetry — no vision scans yet).`);
+      navigate(APP_ROUTES.dashboard);
+      showToast(`Opened ${DEMO_FARM_DEFAULTS.farmName} (SIMULATED).`);
       return;
     }
 
@@ -1884,8 +2068,9 @@ export default function App() {
       alerts: [...bundle.alerts, ...prev.alerts],
     }));
     setActivePage('dashboard');
-    showToast(`Loaded ${DEMO_FARM_DEFAULTS.farmName} with SIMULATED telemetry.`);
-  }, [db.users, db.farms, showToast, supabaseEnabled]);
+    navigate(APP_ROUTES.dashboard);
+    showToast(`Opened ${DEMO_FARM_DEFAULTS.farmName} (SIMULATED).`);
+  }, [db.users, db.farms, navigate, showToast, supabaseEnabled]);
 
   const handleSignup = (name: string, email: string, password: string): string | null =>
     createAccountAndFarm({ name, email, password });
@@ -1897,6 +2082,7 @@ export default function App() {
     if (user.passwordHash !== hashPassword(password)) return 'Incorrect password.';
     setDb((prev) => ({ ...prev, activeUserId: user.id }));
     setActivePage('dashboard');
+    navigate(APP_ROUTES.dashboard, { replace: true });
     showToast(`Signed in as ${user.name}`);
     return null;
   };
@@ -1909,6 +2095,7 @@ export default function App() {
     }
     setDb((prev) => ({ ...prev, activeUserId: null }));
     setUnauthScreen(targetScreen);
+    pendingSignOutToLandingRef.current = targetScreen === 'landing';
     setOnboardMode(targetScreen === 'auth' ? 'login' : db.users.length > 0 ? 'login' : 'signup');
     setOnboardError(null);
     setOnboardNotice(null);
@@ -1917,6 +2104,7 @@ export default function App() {
     setLastFailedPrompt(null);
     setFocusReadingId(null);
     setFocusAnalysisId(null);
+    navigate(targetScreen === 'auth' ? APP_ROUTES.login : APP_ROUTES.landing, { replace: true });
   };
 
   const handleOnboardSubmit = async (e: React.FormEvent) => {
@@ -1962,6 +2150,7 @@ export default function App() {
             setOnboardPassword('');
           } else if (result.user) {
             setActivePage('dashboard');
+            navigate(APP_ROUTES.dashboard, { replace: true });
             showToast(`Signed in as ${trimmedName || result.user.email}`);
             setOnboardName('');
             setOnboardEmail('');
@@ -1971,6 +2160,7 @@ export default function App() {
           const result = await signInWithSupabase(trimmedEmail, onboardPassword);
           if (result.user) {
             setActivePage('dashboard');
+            navigate(APP_ROUTES.dashboard, { replace: true });
             showToast(`Signed in as ${result.user.email}`);
             setOnboardEmail('');
             setOnboardPassword('');
@@ -2008,19 +2198,186 @@ export default function App() {
     }
   };
 
-  const openAuthScreen = (mode: 'login' | 'signup') => {
+  const openAuthScreen = (mode: 'login' | 'signup' | 'forgot_password' | 'reset_password') => {
     setOnboardMode(mode);
     setOnboardError(null);
     setOnboardNotice(null);
     setOnboardRateLimited(false);
+    setResetSentNeutral(false);
+    setResetRequiresLiveAuthNotice(false);
+    setResetSuccessMessage(null);
     setUnauthScreen('auth');
+    navigate(pathFromAuthMode(mode));
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'auto' });
     }
   };
 
-  if (!activeUser) {
-    if (unauthScreen === 'landing') {
+  const clearRecoveryState = () => {
+    recoveryModeRef.current = false;
+    pendingRecoveryUserRef.current = null;
+    setPasswordRecoveryActive(false);
+    setNewPassword('');
+    setConfirmNewPassword('');
+    setShowNewPassword(false);
+    setShowConfirmPassword(false);
+    setResetSuccessMessage(null);
+    if (typeof window !== 'undefined' && isRecoveryUrl(window.location.hash, window.location.search)) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  };
+
+  const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOnboardError(null);
+    setOnboardNotice(null);
+    setOnboardRateLimited(false);
+    setResetSentNeutral(false);
+    setResetRequiresLiveAuthNotice(false);
+
+    const trimmedEmail = onboardEmail.trim();
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailPattern.test(trimmedEmail)) {
+      setOnboardError('Please enter a valid email address.');
+      return;
+    }
+
+    if (!supabaseEnabled) {
+      setResetRequiresLiveAuthNotice(true);
+      return;
+    }
+
+    setOnboardSubmitting(true);
+    try {
+      await requestPasswordResetEmail(
+        trimmedEmail,
+        typeof window !== 'undefined' ? window.location.origin : undefined
+      );
+      setResetSentNeutral(true);
+    } catch (err) {
+      const info = classifyPasswordResetError(err);
+      setOnboardError(info.message);
+      setOnboardRateLimited(info.isRateLimit);
+    } finally {
+      setOnboardSubmitting(false);
+    }
+  };
+
+  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOnboardError(null);
+    setOnboardNotice(null);
+    setOnboardRateLimited(false);
+    setResetSuccessMessage(null);
+
+    const validationError = validateNewPasswordPair(newPassword, confirmNewPassword);
+    if (validationError) {
+      setOnboardError(validationError);
+      return;
+    }
+
+    if (!supabaseEnabled) {
+      setOnboardError(
+        'Updating your password requires live Supabase Auth. In Local Demo Mode, click "Try Demo Farm (SIMULATED)" or return to Sign In.'
+      );
+      return;
+    }
+
+    setOnboardSubmitting(true);
+    try {
+      const result = await updatePasswordWithSupabase(newPassword);
+      setResetSuccessMessage('Password updated! Taking you to your farm…');
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+      const userToHydrate = result.user ?? pendingRecoveryUserRef.current;
+      if (recoveryRedirectTimerRef.current !== null) {
+        window.clearTimeout(recoveryRedirectTimerRef.current);
+      }
+      recoveryRedirectTimerRef.current = window.setTimeout(() => {
+        recoveryModeRef.current = false;
+        pendingRecoveryUserRef.current = null;
+        setPasswordRecoveryActive(false);
+        setNewPassword('');
+        setConfirmNewPassword('');
+        setShowNewPassword(false);
+        setShowConfirmPassword(false);
+        setResetSuccessMessage(null);
+        setOnboardMode('login');
+        if (userToHydrate && hydrateSupabaseUserRef.current) {
+          hydrateSupabaseUserRef.current(userToHydrate);
+        }
+        setActivePage('dashboard');
+        navigate(APP_ROUTES.dashboard, { replace: true });
+      }, 950);
+    } catch (err) {
+      const info = classifyPasswordResetError(err);
+      setOnboardError(info.message);
+      setOnboardRateLimited(info.isRateLimit);
+    } finally {
+      setOnboardSubmitting(false);
+    }
+  };
+
+  const confirmMismatchInline =
+    onboardMode === 'reset_password' &&
+    confirmNewPassword.length > 0 &&
+    newPassword !== confirmNewPassword;
+
+  // Keep auth/landing state strictly synchronized with the URL path
+  useEffect(() => {
+    const norm = normalizePathname(location.pathname);
+    if (norm === APP_ROUTES.landing && !activeUser) {
+      pendingSignOutToLandingRef.current = false;
+    }
+    const redirectTarget = resolveRouteRedirect({
+      pathname: norm,
+      hasAccess: Boolean(activeUser),
+      passwordRecoveryActive,
+    });
+    if (redirectTarget && redirectTarget !== norm) {
+      const target =
+        pendingSignOutToLandingRef.current && redirectTarget === APP_ROUTES.login
+          ? APP_ROUTES.landing
+          : redirectTarget;
+      if (target === APP_ROUTES.landing) {
+        pendingSignOutToLandingRef.current = false;
+      }
+      navigate(target, { replace: true });
+      return;
+    }
+
+    const pageFromUrl = appPageFromPath(norm);
+    if (pageFromUrl) {
+      setActivePage(pageFromUrl);
+    }
+
+    const modeFromUrl = authModeFromPath(norm);
+    if (modeFromUrl) {
+      setUnauthScreen('auth');
+      setOnboardMode(modeFromUrl);
+    } else if (norm === APP_ROUTES.landing && !activeUser && !passwordRecoveryActive) {
+      setUnauthScreen('landing');
+    }
+  }, [location.pathname, activeUser, passwordRecoveryActive, navigate]);
+
+  const currentNormPath = normalizePathname(location.pathname);
+  const currentAuthModeFromUrl = authModeFromPath(currentNormPath);
+  const effectiveAuthMode = passwordRecoveryActive
+    ? 'reset_password'
+    : currentAuthModeFromUrl ?? onboardMode;
+  const shouldShowLanding =
+    !activeUser &&
+    !passwordRecoveryActive &&
+    !currentAuthModeFromUrl &&
+    (currentNormPath === APP_ROUTES.landing || unauthScreen === 'landing');
+  const shouldShowAuth =
+    passwordRecoveryActive ||
+    Boolean(currentAuthModeFromUrl) ||
+    (!activeUser && !isDashboardPath(currentNormPath) && unauthScreen === 'auth');
+
+  if (!activeUser || passwordRecoveryActive || currentAuthModeFromUrl) {
+    if (shouldShowLanding && !shouldShowAuth) {
       return (
         <LandingPage
           onOpenSignIn={() => openAuthScreen('login')}
@@ -2063,214 +2420,573 @@ export default function App() {
 
           <div className="lg:col-span-7 p-5 sm:p-9 flex flex-col justify-center bg-white">
             <div className="mb-4">
-              <button
-                type="button"
-                onClick={() => {
-                  setUnauthScreen('landing');
-                  setOnboardError(null);
-                  setOnboardNotice(null);
-                }}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-500 hover:text-[#14532D] transition-colors cursor-pointer"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Back to overview</span>
-              </button>
-            </div>
-            <div className="mb-5">
-              <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 bg-[#F3F7F4] border border-gray-200/70 rounded-full w-full sm:w-fit" role="tablist" aria-label="Authentication mode">
+              {effectiveAuthMode === 'forgot_password' || effectiveAuthMode === 'reset_password' ? (
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={onboardMode === 'login'}
                   onClick={() => {
+                    if (effectiveAuthMode === 'reset_password') {
+                      clearRecoveryState();
+                    }
                     setOnboardMode('login');
                     setOnboardError(null);
                     setOnboardNotice(null);
                     setOnboardRateLimited(false);
+                    setResetSentNeutral(false);
+                    setResetRequiresLiveAuthNotice(false);
+                    setResetSuccessMessage(null);
+                    navigate(APP_ROUTES.login);
                   }}
-                  className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 sm:py-1.5 text-xs font-semibold rounded-full cursor-pointer transition-all whitespace-nowrap ${
-                    onboardMode === 'login' ? 'bg-white text-[#0B2B18] shadow-sm' : 'text-gray-600 hover:text-[#0B2B18]'
-                  }`}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-500 hover:text-[#14532D] transition-colors cursor-pointer"
                 >
-                  <LogIn className="w-3.5 h-3.5" />
-                  <span>Sign In</span>
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back to Sign In</span>
                 </button>
+              ) : (
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={onboardMode === 'signup'}
                   onClick={() => {
-                    setOnboardMode('signup');
+                    setUnauthScreen('landing');
                     setOnboardError(null);
                     setOnboardNotice(null);
-                    setOnboardRateLimited(false);
+                    navigate(APP_ROUTES.landing);
                   }}
-                  className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 sm:py-1.5 text-xs font-semibold rounded-full cursor-pointer transition-all whitespace-nowrap ${
-                    onboardMode === 'signup' ? 'bg-white text-[#0B2B18] shadow-sm' : 'text-gray-600 hover:text-[#0B2B18]'
-                  }`}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-500 hover:text-[#14532D] transition-colors cursor-pointer"
                 >
-                  <UserPlus className="w-3.5 h-3.5" />
-                  <span>Create Account</span>
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back to home</span>
                 </button>
-              </div>
+              )}
             </div>
 
-            <form onSubmit={handleOnboardSubmit} noValidate className="space-y-4">
-              <div>
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="font-display text-xl font-bold tracking-[-0.02em] text-[#0B2B18]">
-                    {onboardMode === 'signup' ? 'Create your account' : 'Welcome back'}
-                  </h2>
-                  <span className="inline-flex items-center rounded-full border border-gray-200 bg-[#F8FAF9] px-2.5 py-0.5 text-[11px] font-medium text-gray-600 whitespace-nowrap shrink-0">
-                    {supabaseEnabled ? 'Supabase Sync' : 'Local Demo Mode'}
-                  </span>
+            {(effectiveAuthMode === 'login' || effectiveAuthMode === 'signup') && (
+              <div className="mb-5">
+                <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 bg-[#F3F7F4] border border-gray-200/70 rounded-full w-full sm:w-fit" role="tablist" aria-label="Authentication mode">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveAuthMode === 'login'}
+                    onClick={() => {
+                      setOnboardMode('login');
+                      setOnboardError(null);
+                      setOnboardNotice(null);
+                      setOnboardRateLimited(false);
+                      navigate(APP_ROUTES.login);
+                    }}
+                    className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 sm:py-1.5 text-xs font-semibold rounded-full cursor-pointer transition-all whitespace-nowrap ${
+                      effectiveAuthMode === 'login' ? 'bg-white text-[#0B2B18] shadow-sm' : 'text-gray-600 hover:text-[#0B2B18]'
+                    }`}
+                  >
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>Sign In</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveAuthMode === 'signup'}
+                    onClick={() => {
+                      setOnboardMode('signup');
+                      setOnboardError(null);
+                      setOnboardNotice(null);
+                      setOnboardRateLimited(false);
+                      navigate(APP_ROUTES.signup);
+                    }}
+                    className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 sm:py-1.5 text-xs font-semibold rounded-full cursor-pointer transition-all whitespace-nowrap ${
+                      effectiveAuthMode === 'signup' ? 'bg-white text-[#0B2B18] shadow-sm' : 'text-gray-600 hover:text-[#0B2B18]'
+                    }`}
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>Create Account</span>
+                  </button>
                 </div>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  {onboardMode === 'signup'
-                    ? 'Quick setup — customize your poultry house details after signing in.'
-                    : 'Access your poultry houses, snapshots, and alerts.'}
-                </p>
               </div>
+            )}
 
-              <div className="space-y-3.5">
-                {onboardMode === 'signup' && (
+            {effectiveAuthMode === 'forgot_password' ? (
+              <form onSubmit={handleForgotPasswordSubmit} noValidate className="space-y-4">
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-8 h-8 rounded-xl bg-[#EDF7F0] border border-emerald-200/80 flex items-center justify-center shrink-0">
+                        <Mail className="w-4 h-4 text-[#14532D]" />
+                      </span>
+                      <h2 className="font-display text-lg sm:text-xl font-bold tracking-[-0.02em] leading-tight text-[#0B2B18]">
+                        Reset your password
+                      </h2>
+                    </div>
+                    <span className="inline-flex items-center rounded-full border border-gray-200 bg-[#F8FAF9] px-2.5 py-0.5 text-[11px] font-medium text-gray-600 whitespace-nowrap shrink-0">
+                      {supabaseEnabled ? 'Supabase Sync' : 'Local Demo Mode'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1.5 leading-relaxed">
+                    Enter your account email and we&apos;ll send you a secure reset link.
+                  </p>
+                </div>
+
+                {resetSentNeutral ? (
+                  <div
+                    role="status"
+                    className="rounded-2xl border border-emerald-200 bg-[#EDF7F0] px-4 py-4 text-sm text-[#0B2B18] space-y-2"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <CheckCircle2 className="w-5 h-5 text-[#15803D] shrink-0 mt-0.5" />
+                      <p className="leading-relaxed text-xs sm:text-sm">
+                        {PASSWORD_RESET_NEUTRAL_MESSAGE}
+                      </p>
+                    </div>
+                    <div className="pt-1 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOnboardMode('login');
+                          setResetSentNeutral(false);
+                          setOnboardError(null);
+                          navigate(APP_ROUTES.login);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-[#14532D] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0B2B18] transition-colors cursor-pointer"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>Back to Sign In</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="space-y-1">
+                      <label htmlFor="forgot-email" className="block text-xs font-medium text-gray-700">
+                        Email
+                      </label>
+                      <input
+                        id="forgot-email"
+                        type="email"
+                        required
+                        autoComplete="email"
+                        value={onboardEmail}
+                        onChange={(e) => setOnboardEmail(e.target.value)}
+                        placeholder={DEMO_FARM_DEFAULTS.userEmail}
+                        className="w-full rounded-xl border border-gray-200 bg-[#F8FAF9]/60 px-3.5 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/25 focus:border-[#15803D] transition-colors"
+                      />
+                    </div>
+
+                    {resetRequiresLiveAuthNotice && (
+                      <div
+                        role="status"
+                        className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-3 text-xs text-amber-950 leading-relaxed space-y-1.5"
+                      >
+                        <p className="font-semibold">Password reset requires live Supabase Auth</p>
+                        <p>
+                          This workspace is currently running in Local Demo Mode without Supabase email credentials, so no reset email was sent. Return to Sign In or explore the Demo Farm immediately.
+                        </p>
+                      </div>
+                    )}
+
+                    {onboardError && (
+                      <div
+                        role="alert"
+                        className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
+                          onboardRateLimited
+                            ? 'border-amber-300 bg-amber-50 text-amber-900'
+                            : 'border-red-200 bg-red-50 text-red-700'
+                        }`}
+                      >
+                        <p className="font-medium">{onboardError}</p>
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={onboardSubmitting}
+                      className="w-full rounded-full bg-[#14532D] px-5 py-3 text-sm font-semibold text-white hover:bg-[#0B2B18] active:scale-[0.98] disabled:opacity-60 transition-all cursor-pointer shadow-sm"
+                    >
+                      {onboardSubmitting ? 'Sending Reset Link...' : 'Send Reset Link'}
+                    </button>
+                  </>
+                )}
+
+                <div className="relative py-1">
+                  <div className="absolute inset-0 flex items-center" aria-hidden="true">
+                    <div className="w-full border-t border-gray-200" />
+                  </div>
+                  <div className="relative flex justify-center">
+                    <span className="bg-white px-3 text-xs font-medium text-gray-400">or</span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleOpenDemoWorkspace}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-full border border-emerald-200 bg-[#EDF7F0] px-5 py-2.5 text-sm font-semibold text-[#14532D] hover:bg-emerald-100/90 active:scale-[0.98] transition-all cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <span>Try Demo Farm (SIMULATED)</span>
+                </button>
+              </form>
+            ) : effectiveAuthMode === 'reset_password' ? (
+              <form onSubmit={handleResetPasswordSubmit} noValidate className="space-y-4">
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-8 h-8 rounded-xl bg-[#EDF7F0] border border-emerald-200/80 flex items-center justify-center shrink-0">
+                        <KeyRound className="w-4 h-4 text-[#14532D]" />
+                      </span>
+                      <h2 className="font-display text-lg sm:text-xl font-bold tracking-[-0.02em] leading-tight text-[#0B2B18]">
+                        Set New Password
+                      </h2>
+                    </div>
+                    <span className="inline-flex items-center rounded-full border border-gray-200 bg-[#F8FAF9] px-2.5 py-0.5 text-[11px] font-medium text-gray-600 whitespace-nowrap shrink-0">
+                      {supabaseEnabled ? 'Supabase Sync' : 'Local Demo Mode'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1.5 leading-relaxed">
+                    Choose a strong new password (at least 6 characters) for your AgriWatch AI account.
+                  </p>
+                </div>
+
+                {resetSuccessMessage ? (
+                  <div
+                    role="status"
+                    className="rounded-2xl border border-emerald-200 bg-[#EDF7F0] px-4 py-4 text-sm text-[#0B2B18] flex items-center gap-2.5"
+                  >
+                    <CheckCircle2 className="w-5 h-5 text-[#15803D] shrink-0" />
+                    <span className="font-medium">{resetSuccessMessage}</span>
+                  </div>
+                ) : (
+                  <>
+                    <div className="space-y-3.5">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <label htmlFor="reset-new-password" className="block text-xs font-medium text-gray-700">
+                            New Password
+                          </label>
+                          <span className="text-[11px] text-gray-500">Min. 6 characters</span>
+                        </div>
+                        <div className="relative">
+                          <input
+                            id="reset-new-password"
+                            type={showNewPassword ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            value={newPassword}
+                            onChange={(e) => {
+                              setNewPassword(e.target.value);
+                              if (onboardError) setOnboardError(null);
+                            }}
+                            placeholder="Enter a new password"
+                            className="w-full rounded-xl border border-gray-200 bg-[#F8FAF9]/60 pl-3.5 pr-10 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/25 focus:border-[#15803D] transition-colors"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowNewPassword((prev) => !prev)}
+                            aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
+                            className="absolute inset-y-0 right-0 px-3 flex items-center text-gray-400 hover:text-[#0B2B18] cursor-pointer"
+                          >
+                            {showNewPassword ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label htmlFor="reset-confirm-password" className="block text-xs font-medium text-gray-700">
+                          Confirm New Password
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="reset-confirm-password"
+                            type={showConfirmPassword ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            aria-invalid={confirmMismatchInline}
+                            value={confirmNewPassword}
+                            onChange={(e) => {
+                              setConfirmNewPassword(e.target.value);
+                              if (onboardError) setOnboardError(null);
+                            }}
+                            placeholder="Re-enter your new password"
+                            className={`w-full rounded-xl border bg-[#F8FAF9]/60 pl-3.5 pr-10 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 transition-colors ${
+                              confirmMismatchInline
+                                ? 'border-red-300 focus:ring-red-200 focus:border-red-500'
+                                : 'border-gray-200 focus:ring-[#15803D]/25 focus:border-[#15803D]'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowConfirmPassword((prev) => !prev)}
+                            aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                            className="absolute inset-y-0 right-0 px-3 flex items-center text-gray-400 hover:text-[#0B2B18] cursor-pointer"
+                          >
+                            {showConfirmPassword ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                        {confirmMismatchInline && (
+                          <p className="text-[11px] font-medium text-red-600 pt-0.5">
+                            Passwords do not match yet.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    {onboardError && (
+                      <div
+                        role="alert"
+                        className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
+                          onboardRateLimited
+                            ? 'border-amber-300 bg-amber-50 text-amber-900'
+                            : 'border-red-200 bg-red-50 text-red-700'
+                        }`}
+                      >
+                        <p className="font-medium">{onboardError}</p>
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={onboardSubmitting}
+                      className="w-full rounded-full bg-[#14532D] px-5 py-3 text-sm font-semibold text-white hover:bg-[#0B2B18] active:scale-[0.98] disabled:opacity-60 transition-all cursor-pointer shadow-sm"
+                    >
+                      {onboardSubmitting ? 'Updating Password...' : 'Update Password'}
+                    </button>
+                  </>
+                )}
+
+                <div className="relative py-1">
+                  <div className="absolute inset-0 flex items-center" aria-hidden="true">
+                    <div className="w-full border-t border-gray-200" />
+                  </div>
+                  <div className="relative flex justify-center">
+                    <span className="bg-white px-3 text-xs font-medium text-gray-400">or</span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearRecoveryState();
+                    void handleOpenDemoWorkspace();
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-full border border-emerald-200 bg-[#EDF7F0] px-5 py-2.5 text-sm font-semibold text-[#14532D] hover:bg-emerald-100/90 active:scale-[0.98] transition-all cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <span>Try Demo Farm (SIMULATED)</span>
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleOnboardSubmit} noValidate className="space-y-4">
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="font-display text-xl font-bold tracking-[-0.02em] text-[#0B2B18]">
+                      {effectiveAuthMode === 'signup' ? 'Create your account' : 'Welcome back'}
+                    </h2>
+                    <span className="inline-flex items-center rounded-full border border-gray-200 bg-[#F8FAF9] px-2.5 py-0.5 text-[11px] font-medium text-gray-600 whitespace-nowrap shrink-0">
+                      {supabaseEnabled ? 'Supabase Sync' : 'Local Demo Mode'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    {effectiveAuthMode === 'signup'
+                      ? 'Quick setup — customize your poultry house details after signing in.'
+                      : 'Access your poultry houses, snapshots, and alerts.'}
+                  </p>
+                </div>
+
+                <div className="space-y-3.5">
+                  {effectiveAuthMode === 'signup' && (
+                    <div className="space-y-1">
+                      <label htmlFor="onboard-name" className="block text-xs font-medium text-gray-700">
+                        Full Name
+                      </label>
+                      <input
+                        id="onboard-name"
+                        type="text"
+                        required
+                        autoComplete="name"
+                        value={onboardName}
+                        onChange={(e) => setOnboardName(e.target.value)}
+                        placeholder="e.g., Demo Farm Manager"
+                        className="w-full rounded-xl border border-gray-200 bg-[#F8FAF9]/60 px-3.5 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/25 focus:border-[#15803D] transition-colors"
+                      />
+                    </div>
+                  )}
+
                   <div className="space-y-1">
-                    <label htmlFor="onboard-name" className="block text-xs font-medium text-gray-700">
-                      Full Name
+                    <label htmlFor="onboard-email" className="block text-xs font-medium text-gray-700">
+                      Email
                     </label>
                     <input
-                      id="onboard-name"
-                      type="text"
+                      id="onboard-email"
+                      type="email"
                       required
-                      autoComplete="name"
-                      value={onboardName}
-                      onChange={(e) => setOnboardName(e.target.value)}
-                      placeholder="e.g., Demo Farm Manager"
+                      autoComplete="email"
+                      value={onboardEmail}
+                      onChange={(e) => setOnboardEmail(e.target.value)}
+                      placeholder={DEMO_FARM_DEFAULTS.userEmail}
                       className="w-full rounded-xl border border-gray-200 bg-[#F8FAF9]/60 px-3.5 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/25 focus:border-[#15803D] transition-colors"
                     />
                   </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="onboard-password" className="block text-xs font-medium text-gray-700">
+                        Password
+                      </label>
+                      {effectiveAuthMode === 'signup' ? (
+                        <span className="text-[11px] text-gray-500">Min. 6 characters</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOnboardMode('forgot_password');
+                            setOnboardError(null);
+                            setOnboardNotice(null);
+                            setOnboardRateLimited(false);
+                            setResetSentNeutral(false);
+                            setResetRequiresLiveAuthNotice(false);
+                            navigate(APP_ROUTES.forgotPassword);
+                          }}
+                          className="text-[11px] font-semibold text-[#14532D] hover:text-[#0B2B18] hover:underline underline-offset-2 cursor-pointer transition-colors"
+                        >
+                          Forgot password?
+                        </button>
+                      )}
+                    </div>
+                    <div className="relative">
+                      <input
+                        id="onboard-password"
+                        type={showOnboardPassword ? 'text' : 'password'}
+                        required
+                        autoComplete={effectiveAuthMode === 'signup' ? 'new-password' : 'current-password'}
+                        minLength={effectiveAuthMode === 'signup' ? 6 : undefined}
+                        value={onboardPassword}
+                        onChange={(e) => setOnboardPassword(e.target.value)}
+                        placeholder={effectiveAuthMode === 'signup' ? 'Create a password' : 'Enter your password'}
+                        className="w-full rounded-xl border border-gray-200 bg-[#F8FAF9]/60 pl-3.5 pr-10 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/25 focus:border-[#15803D] transition-colors"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowOnboardPassword((prev) => !prev)}
+                        aria-label={showOnboardPassword ? 'Hide password' : 'Show password'}
+                        className="absolute inset-y-0 right-0 px-3 flex items-center text-gray-400 hover:text-[#0B2B18] cursor-pointer"
+                      >
+                        {showOnboardPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {onboardNotice && (
+                  <div
+                    role="status"
+                    className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900 leading-relaxed"
+                  >
+                    {onboardNotice}
+                  </div>
                 )}
 
-                <div className="space-y-1">
-                  <label htmlFor="onboard-email" className="block text-xs font-medium text-gray-700">
-                    Email
-                  </label>
-                  <input
-                    id="onboard-email"
-                    type="email"
-                    required
-                    autoComplete="email"
-                    value={onboardEmail}
-                    onChange={(e) => setOnboardEmail(e.target.value)}
-                    placeholder={DEMO_FARM_DEFAULTS.userEmail}
-                    className="w-full rounded-xl border border-gray-200 bg-[#F8FAF9]/60 px-3.5 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/25 focus:border-[#15803D] transition-colors"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <label htmlFor="onboard-password" className="block text-xs font-medium text-gray-700">
-                      Password
-                    </label>
-                    {onboardMode === 'signup' && (
-                      <span className="text-[11px] text-gray-500">Min. 6 characters</span>
+                {onboardError && (
+                  <div
+                    role="alert"
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
+                      onboardRateLimited
+                        ? 'border-amber-300 bg-amber-50 text-amber-900'
+                        : 'border-red-200 bg-red-50 text-red-700'
+                    }`}
+                  >
+                    <p className="font-medium">{onboardError}</p>
+                    {onboardRateLimited && (
+                      <button
+                        type="button"
+                        onClick={handleOpenDemoWorkspace}
+                        className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-amber-700 px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-800 cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Open Try Demo Farm Instead</span>
+                      </button>
                     )}
                   </div>
-                  <div className="relative">
-                    <input
-                      id="onboard-password"
-                      type={showOnboardPassword ? 'text' : 'password'}
-                      required
-                      autoComplete={onboardMode === 'signup' ? 'new-password' : 'current-password'}
-                      minLength={onboardMode === 'signup' ? 6 : undefined}
-                      value={onboardPassword}
-                      onChange={(e) => setOnboardPassword(e.target.value)}
-                      placeholder={onboardMode === 'signup' ? 'Create a password' : 'Enter your password'}
-                      className="w-full rounded-xl border border-gray-200 bg-[#F8FAF9]/60 pl-3.5 pr-10 py-2.5 text-sm text-[#0B2B18] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#15803D]/25 focus:border-[#15803D] transition-colors"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowOnboardPassword((prev) => !prev)}
-                      aria-label={showOnboardPassword ? 'Hide password' : 'Show password'}
-                      className="absolute inset-y-0 right-0 px-3 flex items-center text-gray-400 hover:text-[#0B2B18] cursor-pointer"
-                    >
-                      {showOnboardPassword ? (
-                        <EyeOff className="w-4 h-4" />
-                      ) : (
-                        <Eye className="w-4 h-4" />
-                      )}
-                    </button>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={onboardSubmitting}
+                  className="w-full rounded-full bg-[#14532D] px-5 py-3 text-sm font-semibold text-white hover:bg-[#0B2B18] active:scale-[0.98] disabled:opacity-60 transition-all cursor-pointer shadow-sm"
+                >
+                  {onboardSubmitting
+                    ? effectiveAuthMode === 'signup'
+                      ? 'Creating Account...'
+                      : 'Signing In...'
+                    : effectiveAuthMode === 'signup'
+                    ? 'Create Account'
+                    : 'Sign In'}
+                </button>
+
+                <div className="relative py-1">
+                  <div className="absolute inset-0 flex items-center" aria-hidden="true">
+                    <div className="w-full border-t border-gray-200" />
+                  </div>
+                  <div className="relative flex justify-center">
+                    <span className="bg-white px-3 text-xs font-medium text-gray-400">or</span>
                   </div>
                 </div>
-              </div>
 
-              {onboardNotice && (
-                <div
-                  role="status"
-                  className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900 leading-relaxed"
+                <button
+                  type="button"
+                  onClick={handleOpenDemoWorkspace}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-full border border-emerald-200 bg-[#EDF7F0] px-5 py-2.5 text-sm font-semibold text-[#14532D] hover:bg-emerald-100/90 active:scale-[0.98] transition-all cursor-pointer"
                 >
-                  {onboardNotice}
-                </div>
-              )}
-
-              {onboardError && (
-                <div
-                  role="alert"
-                  className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
-                    onboardRateLimited
-                      ? 'border-amber-300 bg-amber-50 text-amber-900'
-                      : 'border-red-200 bg-red-50 text-red-700'
-                  }`}
-                >
-                  <p className="font-medium">{onboardError}</p>
-                  {onboardRateLimited && (
-                    <button
-                      type="button"
-                      onClick={handleOpenDemoWorkspace}
-                      className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-amber-700 px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-800 cursor-pointer"
-                    >
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Open Try Demo Farm Instead</span>
-                    </button>
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <span>Try Demo Farm (SIMULATED)</span>
+                </button>
+                <p className="text-[11px] text-center text-gray-500">
+                  Opens {DEMO_FARM_DEFAULTS.farmName} immediately with no signup required.
+                </p>
+                <p className="text-xs text-center text-gray-600 pt-1">
+                  {effectiveAuthMode === 'signup' ? (
+                    <>
+                      Already have an account?{' '}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOnboardMode('login');
+                          setOnboardError(null);
+                          setOnboardNotice(null);
+                          navigate(APP_ROUTES.login);
+                        }}
+                        className="font-semibold text-[#14532D] hover:text-[#0B2B18] hover:underline underline-offset-2 cursor-pointer"
+                      >
+                        Log in
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      New to AgriWatch AI?{' '}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOnboardMode('signup');
+                          setOnboardError(null);
+                          setOnboardNotice(null);
+                          navigate(APP_ROUTES.signup);
+                        }}
+                        className="font-semibold text-[#14532D] hover:text-[#0B2B18] hover:underline underline-offset-2 cursor-pointer"
+                      >
+                        Create an account
+                      </button>
+                    </>
                   )}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={onboardSubmitting}
-                className="w-full rounded-full bg-[#14532D] px-5 py-3 text-sm font-semibold text-white hover:bg-[#0B2B18] active:scale-[0.98] disabled:opacity-60 transition-all cursor-pointer shadow-sm"
-              >
-                {onboardSubmitting
-                  ? onboardMode === 'signup'
-                    ? 'Creating Account...'
-                    : 'Signing In...'
-                  : onboardMode === 'signup'
-                  ? 'Create Account'
-                  : 'Sign In'}
-              </button>
-
-              <div className="relative py-1">
-                <div className="absolute inset-0 flex items-center" aria-hidden="true">
-                  <div className="w-full border-t border-gray-200" />
-                </div>
-                <div className="relative flex justify-center">
-                  <span className="bg-white px-3 text-xs font-medium text-gray-400">or</span>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleOpenDemoWorkspace}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-full border border-emerald-200 bg-[#EDF7F0] px-5 py-2.5 text-sm font-semibold text-[#14532D] hover:bg-emerald-100/90 active:scale-[0.98] transition-all cursor-pointer"
-              >
-                <Sparkles className="w-4 h-4 shrink-0" />
-                <span>Try Demo Farm (SIMULATED)</span>
-              </button>
-              <p className="text-[11px] text-center text-gray-500">
-                Opens {DEMO_FARM_DEFAULTS.farmName} immediately with no signup required.
-              </p>
-            </form>
+                </p>
+              </form>
+            )}
           </div>
         </div>
         </div>
@@ -2278,7 +2994,10 @@ export default function App() {
     );
   }
 
-  const pageTitle = NAV_ITEMS.find((n) => n.id === activePage)?.label ?? 'Overview';
+  const pageTitle =
+    activePage === 'settings'
+      ? 'My Farm'
+      : NAV_ITEMS.find((n) => n.id === activePage)?.label ?? 'Home';
 
   return (
     <div className="min-h-screen bg-[#F8FAF9] text-[#0B2B18] flex">
@@ -2287,7 +3006,7 @@ export default function App() {
         <div className="px-6 py-5 border-b border-white/10">
           <button
             type="button"
-            onClick={() => setActivePage('dashboard')}
+            onClick={() => goToPage('dashboard')}
             className="flex items-center gap-2.5 text-left cursor-pointer"
           >
             <span className="w-8 h-8 rounded-xl bg-emerald-400/15 border border-emerald-300/25 flex items-center justify-center shrink-0">
@@ -2307,7 +3026,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActivePage(item.id)}
+                onClick={() => goToPage(item.id)}
                 className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-full text-sm font-medium transition-all cursor-pointer whitespace-nowrap ${
                   isActive
                     ? 'bg-white text-[#0B2B18] font-semibold shadow-sm'
@@ -2328,7 +3047,20 @@ export default function App() {
           })}
         </nav>
 
-        <div className="px-5 py-4 border-t border-white/10 space-y-2.5">
+        <div className="px-3 pb-3 pt-2 border-t border-white/10 space-y-2.5">
+          <button
+            type="button"
+            onClick={() => goToPage('settings')}
+            className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-full text-sm font-medium transition-all cursor-pointer whitespace-nowrap ${
+              activePage === 'settings'
+                ? 'bg-white text-[#0B2B18] font-semibold shadow-sm'
+                : 'text-emerald-100/80 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            <Settings className="w-4 h-4 shrink-0" />
+            <span>My Farm</span>
+          </button>
+          <div className="px-2 space-y-2.5">
           <div
             className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold tracking-wide uppercase ${
               storageMode === 'supabase'
@@ -2357,6 +3089,7 @@ export default function App() {
             >
               <LogOut className="w-4 h-4" />
             </button>
+          </div>
           </div>
         </div>
       </aside>
@@ -2395,7 +3128,7 @@ export default function App() {
                     key={item.id}
                     type="button"
                     onClick={() => {
-                      setActivePage(item.id);
+                      goToPage(item.id);
                       setMobileMenuOpen(false);
                     }}
                     className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-full text-sm font-medium cursor-pointer transition-colors ${
@@ -2414,6 +3147,55 @@ export default function App() {
                   </button>
                 );
               })}
+              <div className="pt-3 mt-3 border-t border-white/10 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    goToPage('settings');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-full text-sm font-medium cursor-pointer transition-colors ${
+                    activePage === 'settings'
+                      ? 'bg-white text-[#0B2B18] font-semibold'
+                      : 'text-emerald-100/80 hover:bg-white/10'
+                  }`}
+                >
+                  <Settings className="w-4 h-4 shrink-0" />
+                  <span>My Farm</span>
+                </button>
+                <div className="px-1 pt-1">
+                  <div className="grid grid-cols-2 rounded-full bg-white/10 p-0.5 text-xs font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleChangeViewMode('simple');
+                        setMobileMenuOpen(false);
+                      }}
+                      className={`rounded-full py-1.5 cursor-pointer transition-colors ${
+                        viewMode === 'simple'
+                          ? 'bg-white text-[#0B2B18]'
+                          : 'text-emerald-100/80 hover:text-white'
+                      }`}
+                    >
+                      Simple
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleChangeViewMode('technical');
+                        setMobileMenuOpen(false);
+                      }}
+                      className={`rounded-full py-1.5 cursor-pointer transition-colors ${
+                        viewMode === 'technical'
+                          ? 'bg-white text-[#0B2B18]'
+                          : 'text-emerald-100/80 hover:text-white'
+                      }`}
+                    >
+                      Tech
+                    </button>
+                  </div>
+                </div>
+              </div>
             </nav>
             <div className="px-4 py-3.5 border-t border-white/10 flex items-center justify-between gap-2 text-xs">
               <span className="truncate text-emerald-100">{activeUser.name}</span>
@@ -2449,38 +3231,75 @@ export default function App() {
             <h1 className="font-display text-base sm:text-lg font-bold tracking-[-0.02em] text-[#0B2B18] whitespace-nowrap truncate">
               {pageTitle}
             </h1>
-            <span
-              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-                storageMode === 'supabase'
-                  ? 'border-emerald-200 bg-[#EDF7F0] text-[#14532D]'
-                  : 'border-amber-200 bg-amber-50 text-amber-800'
-              }`}
-              title={
-                storageMode === 'supabase'
-                  ? 'Synced with Supabase Postgres & private coop-snapshots Storage'
-                  : 'Data is persisted locally in this browser. Configure Supabase env vars to enable cloud sync.'
-              }
-            >
-              <span>{storageModeLabel(storageMode)}</span>
-            </span>
+            {viewMode === 'technical' && (
+              <span
+                className={`hidden sm:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                  storageMode === 'supabase'
+                    ? 'border-emerald-200 bg-[#EDF7F0] text-[#14532D]'
+                    : 'border-amber-200 bg-amber-50 text-amber-800'
+                }`}
+                title={
+                  storageMode === 'supabase'
+                    ? 'Synced with Supabase Postgres & private coop-snapshots Storage'
+                    : 'Data is persisted locally in this browser. Configure Supabase env vars to enable cloud sync.'
+                }
+              >
+                <span>{storageModeLabel(storageMode)}</span>
+              </span>
+            )}
             {monitoringActive && streamSource && (
               <span className="hidden md:inline-flex items-center gap-1.5 text-xs font-medium text-[#15803D] whitespace-nowrap">
                 <span aria-hidden="true" className="text-gray-300">
                   ·
                 </span>
                 <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                <span className="font-mono">CAM-01 Live ({secondsToNextCapture}s)</span>
+                <span className="font-mono">
+                  {viewMode === 'simple'
+                    ? `Camera on (${secondsToNextCapture}s)`
+                    : `CAM-01 Live (${secondsToNextCapture}s)`}
+                </span>
               </span>
             )}
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {activeFarm && (
+            <div
+              role="group"
+              aria-label="View mode"
+              className="hidden sm:inline-flex items-center rounded-full border border-gray-200 bg-[#F8FAF9] p-0.5 text-[11px] font-semibold shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => handleChangeViewMode('simple')}
+                aria-pressed={viewMode === 'simple'}
+                className={`rounded-full px-2.5 py-1 cursor-pointer transition-colors whitespace-nowrap ${
+                  viewMode === 'simple'
+                    ? 'bg-[#0B2B18] text-white'
+                    : 'text-gray-600 hover:text-[#0B2B18]'
+                }`}
+              >
+                Simple
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeViewMode('technical')}
+                aria-pressed={viewMode === 'technical'}
+                className={`rounded-full px-2.5 py-1 cursor-pointer transition-colors whitespace-nowrap ${
+                  viewMode === 'technical'
+                    ? 'bg-[#0B2B18] text-white'
+                    : 'text-gray-600 hover:text-[#0B2B18]'
+                }`}
+              >
+                Tech
+              </button>
+            </div>
+
+            {activeFarm && viewMode === 'technical' && (
               <>
                 <button
                   type="button"
-                  onClick={() => setActivePage('settings')}
-                  title="Edit flock age and thermal curve in Settings"
+                  onClick={() => goToPage('settings')}
+                  title="Edit flock age and thermal curve in My Farm"
                   className="hidden md:inline-flex items-center gap-1 rounded-full border border-gray-200 bg-[#F8FAF9] px-3 py-1 text-xs font-mono font-medium text-[#0B2B18] hover:bg-gray-100 whitespace-nowrap cursor-pointer tabular-nums transition-colors"
                 >
                   <span>Day {activeFarm.flockAgeDays}</span>
@@ -2554,9 +3373,9 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setActivePage('alerts')}
+              onClick={() => goToPage('alerts')}
               aria-label={`View ${activeAlerts.length} active alerts`}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-mono font-semibold tabular-nums whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 sm:px-3 py-1.5 text-xs font-mono font-semibold tabular-nums whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                 activeAlerts.length > 0
                   ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
                   : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
@@ -2564,6 +3383,20 @@ export default function App() {
             >
               <Bell className="w-3.5 h-3.5" />
               <span>{activeAlerts.length}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => goToPage('settings')}
+              aria-label="My Farm"
+              title="My Farm"
+              className={`inline-flex items-center justify-center rounded-full border p-1.5 sm:p-2 cursor-pointer shrink-0 transition-colors ${
+                activePage === 'settings'
+                  ? 'border-[#0B2B18] bg-[#0B2B18] text-white'
+                  : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50 hover:text-[#0B2B18]'
+              }`}
+            >
+              <Settings className="w-3.5 h-3.5" />
             </button>
 
             <button
@@ -2605,7 +3438,9 @@ export default function App() {
             <div className="flex items-center gap-2 min-w-0">
               <WifiOff className="w-3.5 h-3.5 text-amber-700 shrink-0" />
               <span className="font-medium">
-                Offline Mode — viewing cached alerts &amp; telemetry
+                {viewMode === 'simple'
+                  ? 'No internet — showing saved farm info'
+                  : 'Offline Mode — viewing cached alerts & telemetry'}
                 {(db.offlineQueue?.length ?? 0) > 0
                   ? ` (${db.offlineQueue!.length} reading${db.offlineQueue!.length === 1 ? '' : 's'} queued to sync)`
                   : ''}
@@ -2632,6 +3467,8 @@ export default function App() {
               activeAlerts={activeAlerts}
               allAlerts={farmAlerts}
               geminiConfigured={geminiConfigured}
+              viewMode={viewMode}
+              onChangeViewMode={handleChangeViewMode}
               streamSource={streamSource}
               streamUrl={streamUrl}
               streamLabel={streamLabel}
@@ -2661,7 +3498,12 @@ export default function App() {
               onBindVideoElement={handleBindVideoElement}
               onMediaMetadataReady={handleMediaMetadataReady}
               onMediaError={handleMediaError}
-              onNavigate={setActivePage}
+              onNavigate={goToPage}
+              onOpenVoiceHelper={() => {
+                setAutoListenAssistant(true);
+                goToPage('assistant');
+              }}
+              onAddManualReading={handleAddManualReading}
               onExplainAlertWithAI={handleExplainAlertWithAI}
               onInspectAnalysis={handleInspectSourceAnalysis}
               onLoadSampleDemoData={handleLoadSampleDemoData}
@@ -2672,13 +3514,17 @@ export default function App() {
             <MonitoringView
               farm={activeFarm}
               analyses={farmAnalyses}
-              correlationInsight={correlationInsight}
+              latestReading={latestReading}
               geminiConfigured={geminiConfigured}
+              viewMode={viewMode}
+              activeMediaId={activeMediaId}
+              activeScanId={activeScanId}
+              onSelectScanId={setActiveScanId}
               focusAnalysisId={focusAnalysisId}
               onClearFocusAnalysis={() => setFocusAnalysisId(null)}
               onDeleteAnalysis={handleDeleteAnalysis}
               onVerifyAnalysisCount={handleVerifyAnalysisCount}
-              onOpenEnvironment={() => setActivePage('environment')}
+              onOpenEnvironment={() => goToPage('environment')}
               streamSource={streamSource}
               streamUrl={streamUrl}
               streamLabel={streamLabel}
@@ -2717,6 +3563,7 @@ export default function App() {
               readings={farmReadings}
               latestReading={latestReading}
               correlationInsight={correlationInsight}
+              viewMode={viewMode}
               focusReadingId={focusReadingId}
               onClearFocusReading={() => setFocusReadingId(null)}
               onAddManualReading={handleAddManualReading}
@@ -2753,6 +3600,7 @@ export default function App() {
               farm={activeFarm}
               alerts={farmAlerts}
               latestReading={latestReading}
+              viewMode={viewMode}
               onAcknowledgeAlert={handleAcknowledgeAlert}
               onResolveAlert={handleResolveAlert}
               onExplainAlertWithAI={handleExplainAlertWithAI}
@@ -2761,7 +3609,7 @@ export default function App() {
                 const phone = activeFarm.whatsappNumber?.trim() ?? '';
                 if (!phone) {
                   throw new Error(
-                    'Add a Recipient WhatsApp Number (E.164) in Farms & Settings first.'
+                    'Add a WhatsApp number in My Farm first.'
                   );
                 }
                 const res = await sendWhatsAppNotification({
@@ -2798,6 +3646,9 @@ export default function App() {
               messages={activeConversation?.messages ?? []}
               pendingPrompt={pendingAssistantPrompt}
               geminiConfigured={geminiConfigured}
+              viewMode={viewMode}
+              autoListenOnOpen={autoListenAssistant}
+              onClearAutoListen={() => setAutoListenAssistant(false)}
               sending={assistantSending}
               streamingMessageId={streamingMessageId}
               errorMessage={assistantError}
@@ -2819,6 +3670,7 @@ export default function App() {
               readings={farmReadings}
               analyses={farmAnalyses}
               alerts={farmAlerts}
+              storageMode={storageMode}
               whatsappConfigured={whatsappConfigured}
               onSwitchUser={(userId) => setDb((prev) => ({ ...prev, activeUserId: userId }))}
               onSignOut={handleSignOut}
@@ -2838,7 +3690,7 @@ export default function App() {
       {/* Mobile Bottom Nav */}
       <nav
         aria-label="Mobile bottom navigation"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-gray-100 grid grid-cols-6 h-15"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-gray-100 grid grid-cols-5 h-16"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -2847,15 +3699,15 @@ export default function App() {
             <button
               key={item.id}
               type="button"
-              onClick={() => setActivePage(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer relative transition-colors ${
+              onClick={() => goToPage(item.id)}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer relative transition-colors ${
                 isActive ? 'text-[#14532D] font-semibold' : 'text-gray-500'
               }`}
             >
-              <Icon className="w-4 h-4" />
+              <Icon className="w-5 h-5" />
               <span className="truncate max-w-full px-0.5">{item.shortLabel}</span>
               {item.id === 'alerts' && activeAlerts.length > 0 && (
-                <span className="absolute top-1.5 right-2 w-2 h-2 rounded-full bg-red-600" />
+                <span className="absolute top-2 right-4 w-2 h-2 rounded-full bg-red-600" />
               )}
             </button>
           );

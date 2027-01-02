@@ -20,11 +20,13 @@ import {
 } from '../lib/rules';
 import { buildWhatsAppWebUrl, formatWhatsAppAlertMessage } from '../lib/whatsapp';
 import type { WhatsAppDispatchResult } from '../lib/api';
+import { simplifyAlertForFarmer, type ViewMode } from '../lib/farmerCopy';
 
 interface AlertsViewProps {
   farm: Farm;
   alerts: AlertItem[];
   latestReading?: SensorReading;
+  viewMode?: ViewMode;
   onAcknowledgeAlert: (alertId: string) => void;
   onResolveAlert: (alertId: string, note: string) => void;
   onExplainAlertWithAI: (alert: AlertItem) => void;
@@ -37,6 +39,7 @@ export function AlertsView({
   farm,
   alerts,
   latestReading,
+  viewMode = 'simple',
   onAcknowledgeAlert,
   onResolveAlert,
   onExplainAlertWithAI,
@@ -61,6 +64,180 @@ export function AlertsView({
     setResolvingId(null);
     setNoteText('');
   };
+
+  if (viewMode === 'simple') {
+    const simpleVisible =
+      filter === 'active'
+        ? alerts.filter((a) => a.status === 'active' || a.status === 'acknowledged')
+        : filter === 'resolved'
+        ? alerts.filter((a) => a.status === 'resolved')
+        : alerts;
+    const openCount = activeCount + acknowledgedCount;
+
+    return (
+      <div className="space-y-5 max-w-3xl mx-auto">
+        <section className="rounded-3xl border border-gray-200 bg-white p-5 sm:p-6 shadow-[0_2px_12px_rgba(11,43,24,0.03)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div>
+            <h2 className="font-display text-2xl font-bold text-[#0B2B18]">Alerts</h2>
+            <p className="text-sm text-gray-500 mt-0.5">
+              Simple steps to keep {farm.name} safe and comfortable.
+            </p>
+          </div>
+          <div
+            className="flex items-center gap-1 p-1 bg-[#F3F7F4] rounded-full self-start sm:self-auto"
+            role="group"
+            aria-label="Filter alerts"
+          >
+            <button
+              type="button"
+              onClick={() => setFilter('active')}
+              className={`px-3.5 py-2 text-xs font-semibold rounded-full transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                filter === 'active' ? 'bg-white text-[#0B2B18] shadow-sm' : 'text-gray-600'
+              }`}
+            >
+              Active ({openCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilter('resolved')}
+              className={`px-3.5 py-2 text-xs font-semibold rounded-full transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                filter === 'resolved' ? 'bg-white text-[#0B2B18] shadow-sm' : 'text-gray-600'
+              }`}
+            >
+              Done ({resolvedCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilter('all')}
+              className={`px-3.5 py-2 text-xs font-semibold rounded-full transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                filter === 'all' ? 'bg-white text-[#0B2B18] shadow-sm' : 'text-gray-600'
+              }`}
+            >
+              All ({alerts.length})
+            </button>
+          </div>
+        </section>
+
+        {simpleVisible.length === 0 ? (
+          <section className="rounded-3xl border border-emerald-100 bg-white p-10 text-center shadow-[0_2px_12px_rgba(11,43,24,0.03)]">
+            <div className="w-16 h-16 rounded-3xl bg-[#EDF7F0] text-[#15803D] flex items-center justify-center mx-auto">
+              <CheckCircle2 className="w-9 h-9" />
+            </div>
+            <h3 className="font-display text-2xl font-bold text-[#0B2B18] mt-4">All Good</h3>
+            <p className="text-sm text-gray-600 mt-1 max-w-sm mx-auto">
+              Nothing needs fixing in {farm.name} right now.
+            </p>
+          </section>
+        ) : (
+          <div className="space-y-4">
+            {simpleVisible.map((alert) => {
+              const simple = simplifyAlertForFarmer(alert);
+              const isResolved = alert.status === 'resolved';
+              const toneCard = isResolved
+                ? 'border-gray-200 bg-white'
+                : simple.tone === 'critical'
+                ? 'border-red-200 bg-red-50/60'
+                : simple.tone === 'cold'
+                ? 'border-blue-200 bg-blue-50/60'
+                : simple.tone === 'fault'
+                ? 'border-slate-300 bg-slate-50'
+                : 'border-amber-200 bg-amber-50/60';
+              const toneBadge = isResolved
+                ? 'bg-emerald-100 text-[#14532D]'
+                : simple.tone === 'critical'
+                ? 'bg-red-600 text-white'
+                : simple.tone === 'cold'
+                ? 'bg-blue-600 text-white'
+                : simple.tone === 'fault'
+                ? 'bg-slate-700 text-white'
+                : 'bg-amber-600 text-white';
+
+              return (
+                <article
+                  key={alert.id}
+                  className={`rounded-3xl border p-5 sm:p-6 space-y-4 shadow-[0_2px_10px_rgba(11,43,24,0.03)] ${toneCard}`}
+                >
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${toneBadge}`}>
+                        {isResolved ? (
+                          <>
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Done</span>
+                          </>
+                        ) : (
+                          <>
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                            <span>{simple.badgeLabel}</span>
+                          </>
+                        )}
+                      </span>
+                      <span className="text-xs text-gray-500 tabular-nums">
+                        {formatDateTime(alert.createdAt)}
+                      </span>
+                    </div>
+                    <h3 className="font-display text-xl font-bold text-[#0B2B18]">
+                      {simple.headline}
+                    </h3>
+                    <p className="text-sm font-medium text-gray-800 leading-relaxed">
+                      {simple.actionLine}
+                    </p>
+                    <p className="text-xs text-gray-600">{simple.shortReason}</p>
+                  </div>
+
+                  {!isResolved && (
+                    <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => onResolveAlert(alert.id, 'Checked by farmer')}
+                        className="inline-flex items-center justify-center gap-2 rounded-full bg-[#14532D] hover:bg-[#0B2B18] text-white px-5 py-3 text-sm font-bold cursor-pointer min-h-[46px] transition-colors"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Mark Done</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onExplainAlertWithAI(alert)}
+                        className="inline-flex items-center justify-center gap-2 rounded-full border border-gray-300 bg-white hover:bg-gray-50 text-[#0B2B18] px-4 py-3 text-sm font-semibold cursor-pointer min-h-[46px] transition-colors"
+                      >
+                        <Bot className="w-4 h-4 text-[#15803D]" />
+                        <span>Ask Helper</span>
+                      </button>
+                      {farm.whatsappNumber && (
+                        <a
+                          href={buildWhatsAppWebUrl(
+                            farm.whatsappNumber,
+                            formatWhatsAppAlertMessage({
+                              houseName: farm.name,
+                              severity:
+                                alert.severity === 'critical'
+                                  ? 'Critical'
+                                  : alert.severity === 'warning'
+                                  ? 'Warning'
+                                  : 'Info',
+                              alertType: simple.headline,
+                              summary: simple.shortReason,
+                              recommendation: simple.actionLine,
+                            })
+                          )}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center justify-center gap-2 rounded-full border border-emerald-200 bg-white hover:bg-emerald-50 text-[#14532D] px-4 py-3 text-sm font-semibold min-h-[46px]"
+                        >
+                          <MessageSquare className="w-4 h-4" />
+                          <span>WhatsApp</span>
+                        </a>
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

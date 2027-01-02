@@ -143,3 +143,79 @@ export function formatSpeechRecognitionError(errorCode: string): string {
 export function formatComingSoonToast(language: ComingSoonLanguage): string {
   return `${language} support is coming soon—continuing in English for now.`;
 }
+
+export const NIGERIAN_ENGLISH_VOICE_STYLE =
+  'Speak in a warm, calm, natural Nigerian English accent with clear syllable-timed rhythm and unreduced vowels. Friendly, reassuring, and easy for a local poultry farmer to understand. Keep the pace steady and unhurried.';
+
+/**
+ * Prepares text for TTS synthesis by stripping markdown and trimming cleanly
+ * on a sentence boundary so spoken replies never cut off mid-word.
+ */
+export function sanitizeTextForTts(raw: string, maxChars = 2200): string {
+  const cleaned = stripMarkdownForSpeech(raw);
+  if (cleaned.length <= maxChars) return cleaned;
+  const slice = cleaned.slice(0, maxChars);
+  const lastPeriod = Math.max(slice.lastIndexOf('. '), slice.lastIndexOf('? '), slice.lastIndexOf('! '));
+  if (lastPeriod > maxChars * 0.5) {
+    return slice.slice(0, lastPeriod + 1).trim();
+  }
+  const lastSpace = slice.lastIndexOf(' ');
+  return (lastSpace > 0 ? slice.slice(0, lastSpace) : slice).trim();
+}
+
+export function shouldFallbackToBrowserSpeech(status: number): boolean {
+  return status === 0 || status === 404 || status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+export interface AdvisorTtsResult {
+  blob: Blob;
+  modelUsed: string;
+  accent: string;
+}
+
+export async function fetchAdvisorSpeechAudio(
+  text: string,
+  signal?: AbortSignal
+): Promise<AdvisorTtsResult> {
+  const spoken = sanitizeTextForTts(text);
+  if (!spoken) {
+    throw new Error('Nothing to speak.');
+  }
+
+  const res = await fetch('/api/advisor/speak', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({ text: spoken }),
+  });
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => null) as { error?: string } | null;
+    const err = new Error(body?.error || `TTS service returned HTTP ${res.status}.`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
+  }
+
+  const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
+  if (!contentType.includes('audio/')) {
+    const err = new Error('TTS endpoint did not return playable audio.') as Error & { status?: number };
+    err.status = 502;
+    throw err;
+  }
+
+  const blob = await res.blob();
+  if (!blob || blob.size === 0) {
+    const err = new Error('TTS endpoint returned empty audio.') as Error & { status?: number };
+    err.status = 502;
+    throw err;
+  }
+
+  return {
+    blob,
+    modelUsed: res.headers.get('X-TTS-Model') || 'gemini-3.8-flash-tts',
+    accent: res.headers.get('X-TTS-Accent') || 'en-NG',
+  };
+}
+

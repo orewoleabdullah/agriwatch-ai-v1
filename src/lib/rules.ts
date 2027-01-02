@@ -210,10 +210,18 @@ export function normalizeDetections(
   return rawDetections
     .filter((d) => Array.isArray(d.box_2d) && d.box_2d.length === 4)
     .map((d) => {
-      const ymin = clamp(Number(d.box_2d[0]) || 0, 0, 1000);
-      const xmin = clamp(Number(d.box_2d[1]) || 0, 0, 1000);
-      const ymax = clamp(Number(d.box_2d[2]) || 0, ymin + 10, 1000);
-      const xmax = clamp(Number(d.box_2d[3]) || 0, xmin + 10, 1000);
+      const r0 = Number(d.box_2d[0]);
+      const r1 = Number(d.box_2d[1]);
+      const r2 = Number(d.box_2d[2]);
+      const r3 = Number(d.box_2d[3]);
+      const safeY0 = Number.isFinite(r0) ? r0 : 0;
+      const safeX0 = Number.isFinite(r1) ? r1 : 0;
+      const safeY1 = Number.isFinite(r2) ? r2 : safeY0;
+      const safeX1 = Number.isFinite(r3) ? r3 : safeX0;
+      const ymin = clamp(Math.min(safeY0, safeY1), 0, 990);
+      const xmin = clamp(Math.min(safeX0, safeX1), 0, 990);
+      const ymax = clamp(Math.max(safeY0, safeY1), ymin + 10, 1000);
+      const xmax = clamp(Math.max(safeX0, safeX1), xmin + 10, 1000);
       const box: [number, number, number, number] = [ymin, xmin, ymax, xmax];
       const conf = clamp(Number(d.confidence) || 0, 0.05, 1.0);
       return {
